@@ -106,7 +106,7 @@ export function findJewelry(a, which) {
   const cv = P.getCv();
   const lab = new cv.Mat(); cv.cvtColor(a.rgb, lab, cv.COLOR_RGB2Lab);
   const sk = skinModel(cv, a, lab);
-  const W = a.rgb.cols, H = a.rgb.rows, D = lab.data, AL = a.alpha.data, fw = a.faceW, lm = a.lm;
+  const W = a.rgb.cols, H = a.rgb.rows; let D = lab.data, AL = a.alpha.data, fw = a.faceW, lm = a.lm;
   const mask = cv.Mat.zeros(H, W, cv.CV_8UC1);
   const found = {};
 
@@ -128,11 +128,13 @@ export function findJewelry(a, which) {
     const rw = x1 - x0, rh = y1 - y0; if (rw < 4 || rh < 4) return 0;
     const t = []; const T = (m) => (t.push(m), m);
     const skin = T(new cv.Mat(rh, rw, cv.CV_8UC1)), cand = T(new cv.Mat(rh, rw, cv.CV_8UC1));
+    D = lab.data; AL = a.alpha.data;                     // re-read after allocating (memory may have moved)
+    const SK = skin.data, CA = cand.data;
     for (let y = 0; y < rh; y++) for (let x = 0; x < rw; x++) {
       const i = (y + y0) * W + x + x0, p = i * 3, q = y * rw + x;
       const fg = AL[i] > 140;
-      skin.data[q] = fg && isSkin(p) ? 255 : 0;
-      cand.data[q] = fg && !skin.data[q] && shiny(p) ? 255 : 0;
+      SK[q] = fg && isSkin(p) ? 255 : 0;
+      CA[q] = fg && !SK[q] && shiny(p) ? 255 : 0;
     }
     // things sitting on skin: close the skin mask; holes it fills are not-skin objects on the skin
     const k = Math.max(5, Math.round(closeK)) | 1;
@@ -140,21 +142,25 @@ export function findJewelry(a, which) {
     const closed = T(new cv.Mat()); cv.morphologyEx(skin, closed, cv.MORPH_CLOSE, se);
     // background next to the person (dangling earrings hang against it)
     const bg = T(new cv.Mat(rh, rw, cv.CV_8UC1));
-    for (let y = 0; y < rh; y++) for (let x = 0; x < rw; x++) bg.data[y * rw + x] = AL[(y + y0) * W + x + x0] < 60 ? 255 : 0;
+    AL = a.alpha.data;
+    { const BG = bg.data; for (let y = 0; y < rh; y++) for (let x = 0; x < rw; x++) BG[y * rw + x] = AL[(y + y0) * W + x + x0] < 60 ? 255 : 0; }
     const kb = Math.max(3, Math.round(fw * 0.03)) | 1;
     const seb = T(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(kb, kb))); cv.dilate(bg, bg, seb);
     const hit = T(new cv.Mat(rh, rw, cv.CV_8UC1));
+    AL = a.alpha.data;
+    const CL = closed.data, SK2 = skin.data, CA2 = cand.data, BG2 = bg.data, HI = hit.data;
     for (let q = 0; q < rw * rh; q++) {
       const fg = AL[(((q / rw) | 0) + y0) * W + (q % rw) + x0] > 140;
-      const onSkin = fg && closed.data[q] && !skin.data[q];
+      const onSkin = fg && CL[q] && !SK2[q];
       // necklace: jewelry-coloured things lying on bare skin (never clothing); ears/nose: also hanging by the edge
-      hit.data[q] = (requireShiny ? cand.data[q] && (onSkin || bg.data[q]) : cand.data[q] && (onSkin || closed.data[q])) ? 255 : 0;
+      HI[q] = (requireShiny ? CA2[q] && (onSkin || BG2[q]) : CA2[q] && (onSkin || CL[q])) ? 255 : 0;
     }
     // keep reasonable blobs only
     const labs = T(new cv.Mat()), stats = T(new cv.Mat()), cent = T(new cv.Mat());
     const n = cv.connectedComponentsWithStats(hit, labs, stats, cent, 8, cv.CV_32S);
     const minA = Math.max(4, (fw * 0.008) ** 2), maxA = rw * rh * maxFrac;
     const keep = new Uint8Array(n); let total = 0;
+    const LB = labs.data32S, SK3 = skin.data, BG3 = bg.data;
     const ringW = Math.max(2, Math.round(fw * 0.015));
     for (let i = 1; i < n; i++) {
       const ar = stats.intAt(i, cv.CC_STAT_AREA); if (ar < minA || ar > maxA) continue;
@@ -169,20 +175,20 @@ export function findJewelry(a, which) {
       const bw = stats.intAt(i, cv.CC_STAT_WIDTH), bh = stats.intAt(i, cv.CC_STAT_HEIGHT);
       let ringSkin = 0, ringAll = 0;
       for (let y = Math.max(0, by - ringW); y < Math.min(rh, by + bh + ringW); y++) for (let x = Math.max(0, bx - ringW); x < Math.min(rw, bx + bw + ringW); x++) {
-        const q = y * rw + x; if (labs.data32S[q] === i) continue;
+        const q = y * rw + x; if (LB[q] === i) continue;
         // pixel near the blob?
         let near = false;
         for (let dy = -ringW; dy <= ringW && !near; dy += ringW) for (let dx = -ringW; dx <= ringW && !near; dx += ringW) {
-          const yy = y + dy, xx = x + dx; if (yy >= 0 && yy < rh && xx >= 0 && xx < rw && labs.data32S[yy * rw + xx] === i) near = true;
+          const yy = y + dy, xx = x + dx; if (yy >= 0 && yy < rh && xx >= 0 && xx < rw && LB[yy * rw + xx] === i) near = true;
         }
         if (!near) continue;
-        ringAll++; if (skin.data[q] || (requireShiny && bg.data[q])) ringSkin++;
+        ringAll++; if (SK3[q] || (requireShiny && BG3[q])) ringSkin++;
       }
       if (ringAll && ringSkin / ringAll >= 0.7) { keep[i] = 1; total += ar; }
     }
     if (total) {
       const blob = T(new cv.Mat(rh, rw, cv.CV_8UC1));
-      for (let q = 0; q < rw * rh; q++) blob.data[q] = keep[labs.data32S[q]] ? 255 : 0;
+      { const BL = blob.data; for (let q = 0; q < rw * rh; q++) BL[q] = keep[LB[q]] ? 255 : 0; }
       const d = Math.max(3, Math.round(fw * 0.012)) | 1;
       const se2 = T(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(d, d))); cv.dilate(blob, blob, se2);
       const roi = T(mask.roi(new cv.Rect(x0, y0, rw, rh))); cv.bitwise_or(roi, blob, roi);

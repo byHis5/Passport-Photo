@@ -2,7 +2,7 @@
 //   analyze()  : load photo, person mask (background model), face landmarks, auto-orient
 //   prepare()  : blemish fix, airbrush, dark-skin exposure, white background, heal/inpaint
 //   render()   : straighten, scale + crop to the selected document spec, tone adjustments
-import { FaceLandmarker, FilesetResolver } from "../vendor/mediapipe/vision_bundle.mjs";
+import { FaceDetector, FaceLandmarker, FilesetResolver } from "../vendor/mediapipe/vision_bundle.mjs";
 import * as ort from "../vendor/ort/ort.wasm.min.mjs";
 
 export const DPI = 300;
@@ -21,7 +21,7 @@ const IRIS_A = [468, 469, 470, 471, 472], IRIS_B = [473, 474, 475, 476, 477];
 export class PhotoError extends Error {}
 
 // ------------------------------------------------------------------ model loading
-let cv = null, landmarker = null, segSession = null;
+let cv = null, landmarker = null, detector = null, segSession = null;
 const base = new URL("../", import.meta.url).href;
 
 // NB: the OpenCV.js module object is "thenable" - never return/await it directly or the promise
@@ -29,14 +29,19 @@ const base = new URL("../", import.meta.url).href;
 async function waitForCv() {
   for (let i = 0; i < 900; i++) {
     const c = window.cv;
-    if (c && c.Mat && c.inpaint) { cv = c; return; }
+    if (c && c.Mat && c.inpaint) {
+      cv = c;
+      // reserve working memory once (enough for a large photo), so the heap never has to move mid-step
+      try { const big = new cv.Mat(9000, 9000, cv.CV_32FC1); big.delete(); } catch { /* low-memory device: grow on demand */ }
+      return;
+    }
     await new Promise((r) => setTimeout(r, 100));
   }
   throw new PhotoError("Image library failed to load - reload the page.");
 }
 
 export async function loadModels(progress = () => {}) {
-  if (cv && landmarker && segSession) return;
+  if (cv && landmarker && detector && segSession) return;
   progress("Loading image tools…");
   await waitForCv();
   progress("Loading face model…");
@@ -44,6 +49,10 @@ export async function loadModels(progress = () => {}) {
   landmarker = await FaceLandmarker.createFromOptions(fileset, {
     baseOptions: { modelAssetPath: base + "models/face_landmarker.task", delegate: "CPU" },
     runningMode: "IMAGE", numFaces: 2, minFaceDetectionConfidence: 0.4,
+  });
+  detector = await FaceDetector.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: base + "models/face_detector.tflite", delegate: "CPU" },
+    runningMode: "IMAGE", minDetectionConfidence: 0.5,
   });
   progress("Loading background model…");
   ort.env.wasm.wasmPaths = base + "vendor/ort/";
@@ -91,7 +100,8 @@ async function fileToCanvas(blob) {
 }
 
 // ------------------------------------------------------------------ segmentation (u2net_human_seg)
-async function personMask(rgb) {
+// Returns a FLOAT mask (CV_32F, 0..1) at the size of `rgb`, enlarged smoothly from the model's 320x320 output.
+async function personMaskF(rgb) {
   const t = tracker();
   const S = 320;
   const small = t(new cv.Mat()); cv.resize(rgb, small, new cv.Size(S, S), 0, 0, cv.INTER_AREA);
@@ -101,59 +111,50 @@ async function personMask(rgb) {
   const x = new Float32Array(3 * S * S);
   for (let i = 0, p = 0; i < S * S; i++, p += 3)
     for (let c = 0; c < 3; c++) x[c * S * S + i] = (d[p + c] / mx - mean[c]) / std[c];
-  const feeds = { [segSession.inputNames[0]]: new ort.Tensor("float32", x, [1, 3, S, S]) };
-  const out = await segSession.run(feeds);
+  const out = await segSession.run({ [segSession.inputNames[0]]: new ort.Tensor("float32", x, [1, 3, S, S]) });
   const pred = out[segSession.outputNames[0]].data;
   let lo = Infinity, hi = -Infinity;
   for (let i = 0; i < S * S; i++) { if (pred[i] < lo) lo = pred[i]; if (pred[i] > hi) hi = pred[i]; }
-  const m = t(new cv.Mat(S, S, cv.CV_8UC1));
-  for (let i = 0; i < S * S; i++) m.data[i] = Math.round(((pred[i] - lo) / (hi - lo || 1)) * 255);
-  const alpha = new cv.Mat(); cv.resize(m, alpha, new cv.Size(rgb.cols, rgb.rows), 0, 0, cv.INTER_LANCZOS4);
+  const m = t(new cv.Mat(S, S, cv.CV_32F)), MD = m.data32F;
+  for (let i = 0; i < S * S; i++) MD[i] = (pred[i] - lo) / (hi - lo || 1);
+  const full = new cv.Mat(); cv.resize(m, full, new cv.Size(rgb.cols, rgb.rows), 0, 0, cv.INTER_CUBIC);
+  const F = full.data32F; for (let i = 0; i < F.length; i++) F[i] = F[i] < 0 ? 0 : F[i] > 1 ? 1 : F[i];
   t.free();
-  return cleanAlpha(alpha);
+  return full;
 }
 
-function cleanAlpha(a) {
-  // keep the largest blob (the person), drop stray specks
-  const t = tracker();
-  const bin = t(new cv.Mat()); cv.threshold(a, bin, 127, 255, cv.THRESH_BINARY);
-  const lab = t(new cv.Mat()), stats = t(new cv.Mat()), cent = t(new cv.Mat());
-  const n = cv.connectedComponentsWithStats(bin, lab, stats, cent, 8, cv.CV_32S);
-  if (n > 2) {
-    let keep = 1, best = 0;
-    for (let i = 1; i < n; i++) { const ar = stats.intAt(i, cv.CC_STAT_AREA); if (ar > best) { best = ar; keep = i; } }
-    const blob = t(new cv.Mat(a.rows, a.cols, cv.CV_8UC1));
-    const L = lab.data32S; for (let i = 0; i < L.length; i++) blob.data[i] = L[i] === keep ? 255 : 0;
-    const k = t(cv.Mat.ones(15, 15, cv.CV_8U)); cv.dilate(blob, blob, k);
-    for (let i = 0; i < a.data.length; i++) if (!blob.data[i]) a.data[i] = 0;
-  }
-  t.free();
-  return a;
-}
-
-// Run the model again on a crop around the head and shoulders: ~3x more detail where it matters
-// (hair, ears, face edge), then blend it into the full mask with a soft border.
-async function headPass(rgb, alpha, lm, faceW) {
+// Second, close-up model pass on the head and shoulders (more detail for hair and face edges), blended in softly.
+async function headPassF(rgb, aF, lm, faceW) {
   const ys = lm.map((p) => p[1]), xs = lm.map((p) => p[0]);
   const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
   const x0 = Math.max(0, Math.round(cx - faceW * 1.1)), x1 = Math.min(rgb.cols, Math.round(cx + faceW * 1.1));
   const y0 = Math.max(0, Math.round(Math.min(...ys) - faceW * 0.9)), y1 = Math.min(rgb.rows, Math.round(Math.max(...ys) + faceW * 0.7));
   const w = x1 - x0, h = y1 - y0;
-  if (w < 64 || h < 64 || w * h > rgb.cols * rgb.rows * 0.8) return;   // crop would not add detail
+  // only worth it when the head area is much bigger than the model's 320 px input, and not most of the photo
+  if (Math.min(w, h) < 480 || w * h > rgb.cols * rgb.rows * 0.6) return;
   const crop = rgb.roi(new cv.Rect(x0, y0, w, h)).clone();
-  const m = await personMask(crop); crop.delete();
-  // blend weight: 1 inside, fading to 0 over the last 12% of the crop (unless the crop touches the photo edge)
-  const fx = w * 0.12, fy = h * 0.12, A = alpha.data, M = m.data, W = alpha.cols;
+  const m = await personMaskF(crop); crop.delete();
+  // it may only refine the EDGE zone of the main mask - never erase the solid inside or add far-away blobs
+  const W = aF.cols, H = aF.rows;
+  const zone = new cv.Mat(H, W, cv.CV_8UC1);
+  const A = aF.data32F; let ZD = zone.data;
+  for (let i = 0; i < W * H; i++) ZD[i] = A[i] > 0.03 && A[i] < 0.97 ? 255 : 0;
+  const kz = Math.max(5, Math.round(faceW * 0.08)) | 1;
+  const se = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(kz, kz)); cv.dilate(zone, zone, se); se.delete();
+  cv.GaussianBlur(zone, zone, new cv.Size(0, 0), kz / 4);
+  ZD = zone.data;
+  const A2 = aF.data32F, M2 = m.data32F;
+  const fx = w * 0.12, fy = h * 0.12;
   for (let y = 0; y < h; y++) {
     const wy = Math.min(1, (y0 === 0 ? 1e9 : y) / fy, (y1 === rgb.rows ? 1e9 : h - 1 - y) / fy);
     for (let x = 0; x < w; x++) {
-      const wt = Math.min(wy, (x0 === 0 ? 1e9 : x) / fx, (x1 === rgb.cols ? 1e9 : w - 1 - x) / fx);
-      if (wt <= 0) continue;
       const i = (y + y0) * W + x + x0;
-      A[i] = Math.round(A[i] * (1 - wt) + M[y * w + x] * wt);
+      const wt = Math.min(wy, (x0 === 0 ? 1e9 : x) / fx, (x1 === rgb.cols ? 1e9 : w - 1 - x) / fx) * (ZD[i] / 255);
+      if (wt <= 0) continue;
+      A2[i] = A2[i] * (1 - wt) + M2[y * w + x] * wt;
     }
   }
-  m.delete();
+  zone.delete(); m.delete();
 }
 
 /** manual background brush: edits = [{mask (source space), mode: "erase"|"restore"}] applied over the auto mask */
@@ -172,42 +173,100 @@ export function applyAlphaEdits(a, edits) {
   a.crownCache.clear();
 }
 
-// Snap the (low-res, blurry) model mask to real edges in the full photo with a fast guided filter,
-// then make it fully solid inside the person and fully clear well outside.
-function refineAlpha(rgb, alpha) {
+
+// Colour guided filter (He et al.): snaps the soft model mask to the real edges of the photo using all three
+// colour channels (blonde hair vs bright sky differ in colour even when brightness is similar). Small radius,
+// so it follows hair edges without streaks. Input/output: CV_32F 0..1.
+function guidedMatte(rgb, pF, r, eps) {
   const t = tracker();
-  const W = rgb.cols, H = rgb.rows, s = Math.min(1, 900 / Math.max(W, H));
-  const sw = Math.max(1, Math.round(W * s)), sh = Math.max(1, Math.round(H * s));
-  const grayF = t(new cv.Mat()); { const g = t(new cv.Mat()); cv.cvtColor(rgb, g, cv.COLOR_RGB2GRAY); g.convertTo(grayF, cv.CV_32F, 1 / 255); }
-  const aF = t(new cv.Mat()); alpha.convertTo(aF, cv.CV_32F, 1 / 255);
-  const I = t(new cv.Mat()), Pm = t(new cv.Mat());
-  cv.resize(grayF, I, new cv.Size(sw, sh), 0, 0, cv.INTER_AREA); cv.resize(aF, Pm, new cv.Size(sw, sh), 0, 0, cv.INTER_AREA);
-  const r = Math.max(3, Math.round(Math.max(sw, sh) * 0.008)), ks = new cv.Size(2 * r + 1, 2 * r + 1), eps = 1e-3;
-  const box = (src) => { const d = t(new cv.Mat()); cv.boxFilter(src, d, -1, ks); return d; };
-  const mul = (x, y) => { const d = t(new cv.Mat()); cv.multiply(x, y, d); return d; };
-  const mI = box(I), mP = box(Pm), mIP = box(mul(I, Pm)), mII = box(mul(I, I));
-  const A = t(new cv.Mat(sh, sw, cv.CV_32F)), Bm = t(new cv.Mat(sh, sw, cv.CV_32F));
-  for (let i = 0; i < sw * sh; i++) {
-    const mi = mI.data32F[i], varI = mII.data32F[i] - mi * mi, cov = mIP.data32F[i] - mi * mP.data32F[i];
-    const a = cov / (varI + eps); A.data32F[i] = a; Bm.data32F[i] = mP.data32F[i] - a * mi;
+  const W = rgb.cols, H = rgb.rows, N = W * H, ks = new cv.Size(2 * r + 1, 2 * r + 1);
+  const I = t(new cv.Mat()); rgb.convertTo(I, cv.CV_32FC3, 1 / 255);
+  const ch = t(new cv.MatVector()); cv.split(I, ch);
+  const R = t(ch.get(0)), G = t(ch.get(1)), B = t(ch.get(2));
+  // NB: read .data32F views only after ALL allocations - a memory resize invalidates earlier views
+  const boxM = (m) => { const o = t(new cv.Mat()); cv.boxFilter(m, o, -1, ks); return o; };
+  const mul = (a, b) => { const o = t(new cv.Mat()); cv.multiply(a, b, o); return o; };
+  const bR = boxM(R), bG = boxM(G), bB = boxM(B), bP = boxM(pF);
+  const bRP = boxM(mul(R, pF)), bGP = boxM(mul(G, pF)), bBP = boxM(mul(B, pF));
+  const bRR = boxM(mul(R, R)), bRG = boxM(mul(R, G)), bRB = boxM(mul(R, B)), bGG = boxM(mul(G, G)), bGB = boxM(mul(G, B)), bBB = boxM(mul(B, B));
+  const aR = t(new cv.Mat(H, W, cv.CV_32F)), aG = t(new cv.Mat(H, W, cv.CV_32F)), aB = t(new cv.Mat(H, W, cv.CV_32F)), bb = t(new cv.Mat(H, W, cv.CV_32F));
+  const mR = bR.data32F, mG = bG.data32F, mB = bB.data32F, mP = bP.data32F, mRP = bRP.data32F, mGP = bGP.data32F, mBP = bBP.data32F;
+  const mRR = bRR.data32F, mRG = bRG.data32F, mRB = bRB.data32F, mGG = bGG.data32F, mGB = bGB.data32F, mBB = bBB.data32F;
+  const AR = aR.data32F, AG = aG.data32F, AB = aB.data32F, BB = bb.data32F;
+  for (let i = 0; i < N; i++) {
+    const r0 = mR[i], g0 = mG[i], b0 = mB[i], p0 = mP[i];
+    const cr = mRP[i] - r0 * p0, cg = mGP[i] - g0 * p0, cb = mBP[i] - b0 * p0;
+    const s11 = mRR[i] - r0 * r0 + eps, s12 = mRG[i] - r0 * g0, s13 = mRB[i] - r0 * b0;
+    const s22 = mGG[i] - g0 * g0 + eps, s23 = mGB[i] - g0 * b0, s33 = mBB[i] - b0 * b0 + eps;
+    // inverse of the symmetric 3x3 covariance
+    const i11 = s22 * s33 - s23 * s23, i12 = s13 * s23 - s12 * s33, i13 = s12 * s23 - s13 * s22;
+    const i22 = s11 * s33 - s13 * s13, i23 = s12 * s13 - s11 * s23, i33 = s11 * s22 - s12 * s12;
+    const det = s11 * i11 + s12 * i12 + s13 * i13;
+    const ar = (i11 * cr + i12 * cg + i13 * cb) / det, ag = (i12 * cr + i22 * cg + i23 * cb) / det, ab = (i13 * cr + i23 * cg + i33 * cb) / det;
+    AR[i] = ar; AG[i] = ag; AB[i] = ab; BB[i] = p0 - ar * r0 - ag * g0 - ab * b0;
   }
-  const mA = box(A), mB = box(Bm);
-  const fA = t(new cv.Mat()), fB = t(new cv.Mat());
-  cv.resize(mA, fA, new cv.Size(W, H), 0, 0, cv.INTER_LINEAR); cv.resize(mB, fB, new cv.Size(W, H), 0, 0, cv.INTER_LINEAR);
-  // solid core / clear outside, from the model mask
-  const bin = t(new cv.Mat()); cv.threshold(alpha, bin, 127, 255, cv.THRESH_BINARY);
-  const kk = Math.max(5, Math.round(Math.max(W, H) * 0.02)) | 1;
-  const se = t(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(kk, kk)));
-  const core = t(new cv.Mat()), reach = t(new cv.Mat()); cv.erode(bin, core, se); cv.dilate(bin, reach, se);
-  const out = new cv.Mat(H, W, cv.CV_8UC1);
-  for (let i = 0; i < W * H; i++) {
-    let q = fA.data32F[i] * grayF.data32F[i] + fB.data32F[i];
-    q = (q - 0.1) / 0.8;                              // stretch: faint haze -> 0, near-solid -> 1
-    if (core.data[i]) q = 1; else if (!reach.data[i]) q = 0;
-    out.data[i] = q <= 0 ? 0 : q >= 1 ? 255 : Math.round(q * 255);
-  }
-  alpha.delete(); t.free();
+  const QR = boxM(aR), QG = boxM(aG), QB = boxM(aB), Qb = boxM(bb);
+  const out = new cv.Mat(H, W, cv.CV_32F);
+  const qR = QR.data32F, qG = QG.data32F, qB = QB.data32F, qb = Qb.data32F, O = out.data32F, Rd = R.data32F, Gd = G.data32F, Bd = B.data32F;
+  for (let i = 0; i < N; i++) { const q = qR[i] * Rd[i] + qG[i] * Gd[i] + qB[i] * Bd[i] + qb[i]; O[i] = q < 0 ? 0 : q > 1 ? 1 : q; }
+  t.free();
   return out;
+}
+
+const smoothstep = (lo, hi, v) => { const x = (v - lo) / (hi - lo); return x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x); };
+
+// Keep the person (largest solid region) and fade out stray specks - with a soft border, never a hard cut.
+function keepLargestF(aF) {
+  const t = tracker();
+  const W = aF.cols, H = aF.rows, N = W * H;
+  const bin = t(new cv.Mat(H, W, cv.CV_8UC1)), A = aF.data32F;
+  const BD = bin.data; for (let i = 0; i < N; i++) BD[i] = A[i] > 0.5 ? 255 : 0;
+  const lab = t(new cv.Mat()), stats = t(new cv.Mat()), cent = t(new cv.Mat());
+  const n = cv.connectedComponentsWithStats(bin, lab, stats, cent, 8, cv.CV_32S);
+  if (n > 2) {
+    let keep = 1, best = 0;
+    for (let i = 1; i < n; i++) { const ar = stats.intAt(i, cv.CC_STAT_AREA); if (ar > best) { best = ar; keep = i; } }
+    const blob = t(new cv.Mat(H, W, cv.CV_8UC1)); const L = lab.data32S;
+    let OD = blob.data; for (let i = 0; i < N; i++) OD[i] = L[i] === keep ? 255 : 0;
+    const k = Math.max(9, Math.round(Math.max(W, H) * 0.012)) | 1;
+    const se = t(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(k, k))); cv.dilate(blob, blob, se);
+    cv.GaussianBlur(blob, blob, new cv.Size(0, 0), k / 4);
+    OD = blob.data; const AA = aF.data32F;
+    for (let i = 0; i < N; i++) AA[i] *= OD[i] / 255;
+  }
+  t.free();
+}
+
+/** float mask -> soft edge zone (pixels within `rad` px of the transition), as CV_8UC1 */
+function edgeZone(a8, rad) {
+  const t = tracker();
+  const W = a8.cols, H = a8.rows, N = W * H;
+  const z = new cv.Mat(H, W, cv.CV_8UC1);
+  const ZZ = z.data, AA = a8.data;
+  for (let i = 0; i < N; i++) ZZ[i] = AA[i] > 4 && AA[i] < 251 ? 255 : 0;
+  const k = 2 * Math.max(1, Math.round(rad)) + 1;
+  const se = t(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(k, k))); cv.dilate(z, z, se);
+  t.free();
+  return z;
+}
+
+// In the edge zone only: pixels whose colour matches the background behind them are background.
+// The decision is smoothed over neighbouring pixels, so it never leaves holes or speckles.
+function cleanEdgeSoft(rgb, a8, bgEst, rad) {
+  const t = tracker();
+  const W = rgb.cols, H = rgb.rows, N = W * H;
+  const zone = t(edgeZone(a8, rad));
+  const wbg = t(cv.Mat.zeros(H, W, cv.CV_32F));
+  const D = rgb.data, B = bgEst.data, ZD = zone.data, Wb = wbg.data32F;
+  for (let i = 0, p = 0; i < N; i++, p += 3) {
+    if (!ZD[i]) continue;
+    const d = Math.hypot(D[p] - B[p], D[p + 1] - B[p + 1], D[p + 2] - B[p + 2]);
+    Wb[i] = d >= 34 ? 0 : d <= 10 ? 1 : (34 - d) / 24;
+  }
+  cv.GaussianBlur(wbg, wbg, new cv.Size(0, 0), 1.2);
+  const Wb2 = wbg.data32F, A2 = a8.data, ZD2 = zone.data;
+  for (let i = 0; i < N; i++) if (ZD2[i] && Wb2[i] > 0.001) A2[i] = Math.round(A2[i] * (1 - Math.min(1, Wb2[i])));
+  t.free();
 }
 
 // Smooth estimate of what the background looked like behind every pixel (from nearby background pixels)
@@ -219,11 +278,12 @@ function estimateBackground(rgb, alpha, coarseOnly = false) {
   cv.resize(rgb, small, new cv.Size(sw, sh), 0, 0, cv.INTER_AREA); cv.resize(alpha, as, new cv.Size(sw, sh), 0, 0, cv.INTER_AREA);
   const num = t(new cv.Mat(sh, sw, cv.CV_32FC3)), den = t(new cv.Mat(sh, sw, cv.CV_32F));
   let gr = 0, gg = 0, gb = 0, gn = 0;
+  const AS = as.data, DN = den.data32F, NM = num.data32F, SM = small.data;
   for (let i = 0, p = 0; i < sw * sh; i++, p += 3) {
-    const u = 1 - as.data[i] / 255, w = u * u * u * u;          // only trust clear background
-    den.data32F[i] = w;
-    for (let c = 0; c < 3; c++) num.data32F[p + c] = small.data[p + c] * w;
-    if (w > 0.9) { gr += small.data[p]; gg += small.data[p + 1]; gb += small.data[p + 2]; gn++; }
+    const u = 1 - AS[i] / 255, w = u * u * u * u;          // only trust clear background
+    DN[i] = w;
+    for (let c = 0; c < 3; c++) NM[p + c] = SM[p + c] * w;
+    if (w > 0.9) { gr += SM[p]; gg += SM[p + 1]; gb += SM[p + 2]; gn++; }
   }
   // two scales: a close-range estimate (follows shadows on the wall right up to the outline) wherever enough
   // wall is nearby, and a wide one elsewhere; average background far inside the person.
@@ -232,14 +292,15 @@ function estimateBackground(rgb, alpha, coarseOnly = false) {
   const [nF, dF] = blur(Math.max(1.5, Math.max(sw, sh) * 0.012));
   const [nC, dC] = blur(Math.max(3, Math.max(sw, sh) * 0.05));
   const g = gn ? [gr / gn, gg / gn, gb / gn] : [255, 255, 255];
-  const est = t(new cv.Mat(sh, sw, cv.CV_8UC3));
+  const est = t(new cv.Mat(sh, sw, cv.CV_8UC3)), ED = est.data;
+  const DF = dF.data32F, DC = dC.data32F, NF = nF.data32F, NC = nC.data32F;
   for (let i = 0, p = 0; i < sw * sh; i++, p += 3) {
-    const df = dF.data32F[i], dc = dC.data32F[i];
+    const df = DF[i], dc = DC[i];
     const kf = coarseOnly ? 0 : Math.min(1, df / 0.08), kc = Math.min(1, dc / 0.02);
     for (let c = 0; c < 3; c++) {
-      const coarse = dc > 1e-6 ? (nC.data32F[p + c] / dc) * kc + g[c] * (1 - kc) : g[c];
-      const fine = df > 1e-6 ? nF.data32F[p + c] / df : coarse;
-      est.data[p + c] = Math.round(fine * kf + coarse * (1 - kf));
+      const coarse = dc > 1e-6 ? (NC[p + c] / dc) * kc + g[c] * (1 - kc) : g[c];
+      const fine = df > 1e-6 ? NF[p + c] / df : coarse;
+      ED[p + c] = Math.round(fine * kf + coarse * (1 - kf));
     }
   }
   const full = new cv.Mat(); cv.resize(est, full, new cv.Size(W, H), 0, 0, cv.INTER_LINEAR);
@@ -247,76 +308,57 @@ function estimateBackground(rgb, alpha, coarseOnly = false) {
   return full;
 }
 
-// Pixels near the outline whose colour matches the background behind them are background: clear them.
-// Covers soft edges and pockets of wall showing between curls / under clips that the model counted as person.
-function cleanEdgeAlpha(rgb, alpha, bgEst) {
-  const t = tracker();
-  const W = rgb.cols, H = rgb.rows;
-  const bin = t(new cv.Mat()); cv.threshold(alpha, bin, 127, 255, cv.THRESH_BINARY);
-  const k = Math.max(7, Math.round(Math.max(W, H) * 0.06)) | 1;
-  const se = t(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(k, k)));
-  const deep = t(new cv.Mat()); cv.erode(bin, deep, se);
-  const D = rgb.data, B = bgEst.data, A = alpha.data, DP = deep.data;
-  for (let i = 0, p = 0; i < A.length; i++, p += 3) {
-    const a = A[i]; if (a === 0 || DP[i]) continue;
-    const d = Math.hypot(D[p] - B[p], D[p + 1] - B[p + 1], D[p + 2] - B[p + 2]);
-    if (d < 34) A[i] = Math.round(a * Math.max(0, (d - 10) / 24));
-  }
-  // choke: pull the outline in ~1-2 px so no rim of the old background survives
-  const iters = Math.max(1, Math.round(Math.max(W, H) / 1000));
-  const k3 = t(cv.Mat.ones(3, 3, cv.CV_8U));
-  cv.erode(alpha, alpha, k3, new cv.Point(-1, -1), iters);
-  // tidy: drop specks left floating in the background
-  const cleaned = cleanAlpha(alpha);
-  t.free();
-  return cleaned;
-}
-
 // Shadows cast on the wall next to the person: same colour as the wall, just darker, smooth (no texture),
 // and they fade SOFTLY into the lit wall. Hair has texture; shoulders, clothes and hair edges meet the wall
 // with a SHARP edge. Only patches that pass all of these tests are cleared - never the face.
 function removeShadows(rgb, alpha, bgEst, lm, faceW) {
   const t = tracker();
-  const W = rgb.cols, H = rgb.rows, N = W * H, D = rgb.data, B = bgEst.data, A = alpha.data;
+  const W = rgb.cols, H = rgb.rows, N = W * H;
   // luminance, its local texture and edge strength
   const Y = t(new cv.Mat(H, W, cv.CV_32F)), Yb = t(new cv.Mat(H, W, cv.CV_32F));
-  for (let i = 0, p = 0; i < N; i++, p += 3) { Y.data32F[i] = 0.299 * D[p] + 0.587 * D[p + 1] + 0.114 * D[p + 2]; Yb.data32F[i] = 0.299 * B[p] + 0.587 * B[p + 1] + 0.114 * B[p + 2]; }
+  const YD = Y.data32F, YBD = Yb.data32F, D = rgb.data, B = bgEst.data;
+  for (let i = 0, p = 0; i < N; i++, p += 3) { YD[i] = 0.299 * D[p] + 0.587 * D[p + 1] + 0.114 * D[p + 2]; YBD[i] = 0.299 * B[p] + 0.587 * B[p + 1] + 0.114 * B[p + 2]; }
   const Ys = t(new cv.Mat()); cv.GaussianBlur(Y, Ys, new cv.Size(0, 0), 1.2);
   const k = 7, ks = new cv.Size(k, k);
   const m1 = t(new cv.Mat()), m2 = t(new cv.Mat()), Y2 = t(new cv.Mat()); cv.multiply(Y, Y, Y2);
   cv.boxFilter(Y, m1, -1, ks); cv.boxFilter(Y2, m2, -1, ks);
   const gx = t(new cv.Mat()), gy = t(new cv.Mat()); cv.Sobel(Ys, gx, cv.CV_32F, 1, 0, 3); cv.Sobel(Ys, gy, cv.CV_32F, 0, 1, 3);
   // protect the face (and a margin around it)
+  // (a slightly enlarged face oval, drawn directly - much faster than growing the outline pixel by pixel)
   const face = t(cv.Mat.zeros(H, W, cv.CV_8UC1));
-  fillPolys(face, [FACE_OVAL.map((i) => lm[i])], 255);
-  const kd = Math.max(5, Math.round(faceW * 0.25)) | 1;
-  const sef = t(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(kd, kd))); cv.dilate(face, face, sef);
+  const ov = FACE_OVAL.map((i) => lm[i]), ocx = ov.reduce((a, p) => a + p[0], 0) / ov.length, ocy = ov.reduce((a, p) => a + p[1], 0) / ov.length;
+  const grow = faceW * 0.125;
+  fillPolys(face, [ov.map(([x, y]) => { const dx = x - ocx, dy = y - ocy, d = Math.hypot(dx, dy) || 1; return [x + (dx / d) * grow, y + (dy / d) * grow]; })], 255);
   // shadow candidates
   const cand = t(cv.Mat.zeros(H, W, cv.CV_8UC1)), C = cand.data;
+  const FD = face.data, M1 = m1.data32F, M2 = m2.data32F, YD2 = Y.data32F, YB2 = Yb.data32F, AD = alpha.data, D2 = rgb.data, B2 = bgEst.data;
   for (let i = 0, p = 0; i < N; i++, p += 3) {
-    if (A[i] === 0 || face.data[i]) continue;
-    const y = Y.data32F[i], yb = Yb.data32F[i]; if (yb < 40) continue;
+    if (AD[i] === 0 || FD[i]) continue;
+    const y = YD2[i], yb = YB2[i]; if (yb < 40) continue;
     const ratio = y / yb; if (ratio < 0.35 || ratio > 0.97) continue;              // darker than the wall, not black
-    const s1 = D[p] + D[p + 1] + D[p + 2] + 1, s2 = B[p] + B[p + 1] + B[p + 2] + 1;
-    const dc = Math.abs(D[p] / s1 - B[p] / s2) + Math.abs(D[p + 1] / s1 - B[p + 1] / s2) + Math.abs(D[p + 2] / s1 - B[p + 2] / s2);
+    const s1 = D2[p] + D2[p + 1] + D2[p + 2] + 1, s2 = B2[p] + B2[p + 1] + B2[p + 2] + 1;
+    const dc = Math.abs(D2[p] / s1 - B2[p] / s2) + Math.abs(D2[p + 1] / s1 - B2[p + 1] / s2) + Math.abs(D2[p + 2] / s1 - B2[p + 2] / s2);
     if (dc > 0.06) continue;                                                       // same colour as the wall
-    const mu = m1.data32F[i], sd = Math.sqrt(Math.max(0, m2.data32F[i] - mu * mu));
+    const mu = M1[i], sd = Math.sqrt(Math.max(0, M2[i] - mu * mu));
     if (sd > 10) continue;                                                         // smooth (hair is textured)
     C[i] = 255;
   }
   const labs = t(new cv.Mat()), stats = t(new cv.Mat()), cent = t(new cv.Mat());
-  const n = cv.connectedComponentsWithStats(cand, labs, stats, cent, 8, cv.CV_32S);
+  const n = cv.countNonZero(cand) ? cv.connectedComponentsWithStats(cand, labs, stats, cent, 8, cv.CV_32S) : 0;
   if (n > 1) {
     // per patch: how much of its outline touches clear background, and how sharp that boundary is
     const touch = new Float64Array(n), gsum = new Float64Array(n), border = new Float64Array(n);
-    const L = labs.data32S;
+    const L = labs.data32S, GX = gx.data32F, GY = gy.data32F, AD3 = alpha.data;
     for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
       const i = y * W + x, l = L[i]; if (!l) continue;
       let edge = false, bgN = false;
-      for (const j of [i - 1, i + 1, i - W, i + W]) if (L[j] !== l) { edge = true; if (A[j] < 30) bgN = true; }
+      if (L[i - 1] !== l) { edge = true; if (AD3[i - 1] < 30) bgN = true; }
+      if (L[i + 1] !== l) { edge = true; if (AD3[i + 1] < 30) bgN = true; }
+      if (L[i - W] !== l) { edge = true; if (AD3[i - W] < 30) bgN = true; }
+      if (L[i + W] !== l) { edge = true; if (AD3[i + W] < 30) bgN = true; }
       if (!edge) continue;
       border[l]++;
-      if (bgN) { touch[l]++; gsum[l] += Math.hypot(gx.data32F[i], gy.data32F[i]); }
+      if (bgN) { touch[l]++; gsum[l] += Math.hypot(GX[i], GY[i]); }
     }
     const minA = Math.max(20, (faceW * 0.02) ** 2), keep = new Uint8Array(n);
     for (let l = 1; l < n; l++) {
@@ -326,10 +368,12 @@ function removeShadows(rgb, alpha, bgEst, lm, faceW) {
     }
     let any = false;
     const sh = t(cv.Mat.zeros(H, W, cv.CV_8UC1));
-    for (let i = 0; i < N; i++) if (keep[L[i]]) { sh.data[i] = 255; any = true; }
+    let SH = sh.data;
+    for (let i = 0; i < N; i++) if (keep[L[i]]) { SH[i] = 255; any = true; }
     if (any) {
       cv.GaussianBlur(sh, sh, new cv.Size(0, 0), 1.5);
-      for (let i = 0; i < N; i++) if (sh.data[i]) A[i] = Math.round(A[i] * (1 - sh.data[i] / 255));
+      SH = sh.data; const AD4 = alpha.data;
+      for (let i = 0; i < N; i++) if (SH[i]) AD4[i] = Math.round(AD4[i] * (1 - SH[i] / 255));
       // bgEst under a removed shadow: use the shadowed wall itself so the white fill is clean
     }
   }
@@ -337,38 +381,37 @@ function removeShadows(rgb, alpha, bgEst, lm, faceW) {
   return alpha;
 }
 
-// The last few pixels of the outline: anything that is the wall's colour but darker than the lit wall is
-// shadow on the wall (skin has a different colour; dark hair/beard is far darker than a shadow) -> clear it.
-function shadowRim(rgb, alpha) {
+// The last few pixels of the outline: wall-coloured but darker than the lit wall = shadow on the wall -> clear it.
+// (Skin has a different colour; dark hair/beards are far darker than a shadow.) Smoothed, edge zone only.
+function shadowRimSoft(rgb, a8, rad) {
   const t = tracker();
-  const W = rgb.cols, H = rgb.rows, N = W * H, D = rgb.data, A = alpha.data;
-  const lit = t(estimateBackground(rgb, alpha, true)), L = lit.data;            // the wall as if fully lit
-  const bg = t(new cv.Mat(H, W, cv.CV_8UC1));
-  for (let i = 0; i < N; i++) bg.data[i] = A[i] < 30 ? 255 : 0;
-  const R = Math.max(3, Math.round(Math.max(W, H) * 0.005)) * 2 + 1;
-  const se = t(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(R, R)));
-  const near = t(new cv.Mat()); cv.dilate(bg, near, se);
+  const W = rgb.cols, H = rgb.rows, N = W * H;
+  const lit = t(estimateBackground(rgb, a8, true));                           // the wall as if fully lit
+  const zone = t(edgeZone(a8, rad));
+  const ws = t(cv.Mat.zeros(H, W, cv.CV_32F));
+  const D = rgb.data, A = a8.data, L = lit.data, ZD = zone.data, Ws = ws.data32F;
   for (let i = 0, p = 0; i < N; i++, p += 3) {
-    if (!A[i] || !near.data[i]) continue;
+    if (!ZD[i] || !A[i]) continue;
     const y = 0.299 * D[p] + 0.587 * D[p + 1] + 0.114 * D[p + 2], yl = 0.299 * L[p] + 0.587 * L[p + 1] + 0.114 * L[p + 2];
     if (yl < 60) continue;
     const ratio = y / yl; if (ratio < 0.45 || ratio > 1.02) continue;
     const s1 = D[p] + D[p + 1] + D[p + 2] + 1, s2 = L[p] + L[p + 1] + L[p + 2] + 1;
     const dc = Math.abs(D[p] / s1 - L[p] / s2) + Math.abs(D[p + 1] / s1 - L[p + 1] / s2) + Math.abs(D[p + 2] / s1 - L[p + 2] / s2);
-    if (dc >= 0.06) continue;
-    A[i] = Math.round(A[i] * Math.min(1, Math.max(0, (dc - 0.02) / 0.04)));   // wall-coloured -> background
+    Ws[i] = 1 - smoothstep(0.02, 0.06, dc);
   }
+  cv.GaussianBlur(ws, ws, new cv.Size(0, 0), 1.2);
+  const W2 = ws.data32F, A2 = a8.data;
+  for (let i = 0; i < N; i++) if (W2[i] > 0.001) A2[i] = Math.round(A2[i] * (1 - Math.min(1, W2[i])));
   t.free();
-  return cleanAlpha(alpha);
 }
 
-function bodyEdge(alpha) {
+function bodyEdgeF(aF) {
   // number of 90deg clockwise turns so the shoulders (widest mask part) sit at the bottom
-  const h = alpha.rows, w = alpha.cols, A = alpha.data, bh = Math.max(1, h >> 3), bw = Math.max(1, w >> 3);
-  const cov = (y0, y1, x0, x1) => { let c = 0; for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) c += A[y * w + x] > 127; return c / ((y1 - y0) * (x1 - x0)); };
+  const h = aF.rows, w = aF.cols, A = aF.data32F, bh = Math.max(1, h >> 3), bw = Math.max(1, w >> 3);
+  const cov = (y0, y1, x0, x1) => { let c = 0; for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) c += A[y * w + x] > 0.5; return c / ((y1 - y0) * (x1 - x0)); };
   const c = { 0: cov(h - bh, h, 0, w), 2: cov(0, bh, 0, w), 1: cov(0, h, 0, bw), 3: cov(0, h, w - bw, w) };
   let best = 0; for (const k of [1, 2, 3]) if (c[k] > c[best]) best = k;
-  return best !== 0 && c[best] > c[0] + 0.25 ? best : 0;
+  return best;
 }
 
 function rotateQuarter(mat, k) {
@@ -381,31 +424,116 @@ function rotateQuarter(mat, k) {
 function detectLandmarks(rgb) {
   const canvas = matToCanvas(rgb);
   const res = landmarker.detect(canvas);
-  if (!res.faceLandmarks || !res.faceLandmarks.length) throw new PhotoError("No face detected. Use a clear, front-facing photo.");
+  if (!res.faceLandmarks || !res.faceLandmarks.length) return null;
   const faces = res.faceLandmarks.map((f) => f.map((p) => [p.x * rgb.cols, p.y * rgb.rows]));
   const span = (f) => { const xs = f.map((p) => p[0]), ys = f.map((p) => p[1]); return (Math.max(...xs) - Math.min(...xs)) * (Math.max(...ys) - Math.min(...ys)); };
   faces.sort((a, b) => span(b) - span(a));
   return { lm: faces[0], n: faces.length };
 }
 
+// Find the face: the face DETECTOR (any size, with a confidence score) locates it - on the whole photo, then on
+// overlapping zoomed tiles if the face is small - and the landmark model is then run on a crop around that face.
+function detectBoxes(mat, x0 = 0, y0 = 0) {
+  const res = detector.detect(matToCanvas(mat));
+  return (res.detections || []).map((d) => ({ x: d.boundingBox.originX + x0, y: d.boundingBox.originY + y0, w: d.boundingBox.width, h: d.boundingBox.height, score: d.categories?.[0]?.score ?? 0 }));
+}
+
+function findFace(rgb, aF) {
+  const W = rgb.cols, H = rgb.rows, A = aF.data32F;
+  const onPerson = (b) => { const cx = Math.round(b.x + b.w / 2), cy = Math.round(b.y + b.h / 2); return cx >= 0 && cy >= 0 && cx < W && cy < H && A[cy * W + cx] > 0.5; };
+  let boxes = detectBoxes(rgb);
+  if (!boxes.some((b) => b.score >= 0.7 && onPerson(b))) {
+    for (const f of [0.5, 0.33]) {                     // zoomed, overlapping tiles
+      const side = Math.round(Math.min(W, H) * f * 1.4), step = Math.round(side / 2);
+      for (let y = 0; y < H - step / 2; y += step) for (let x = 0; x < W - step / 2; x += step) {
+        const x0 = Math.min(x, Math.max(0, W - side)), y0 = Math.min(y, Math.max(0, H - side));
+        const w = Math.min(side, W - x0), h = Math.min(side, H - y0);
+        const crop = rgb.roi(new cv.Rect(x0, y0, w, h)).clone();
+        boxes.push(...detectBoxes(crop, x0, y0)); crop.delete();
+      }
+      if (boxes.some((b) => b.score >= 0.7 && onPerson(b))) break;
+    }
+  }
+  // keep faces that sit on the person mask; merge duplicates from overlapping tiles; most confident first
+  if (DEBUG) console.log("[ppg] face boxes", JSON.stringify(boxes.map((b) => ({ x: b.x | 0, y: b.y | 0, w: b.w | 0, s: +b.score.toFixed(2), on: onPerson(b) }))));
+  boxes = boxes.filter((b) => b.score >= 0.5 && onPerson(b)).sort((a, b) => (b.score - a.score) || (b.w * b.h - a.w * a.h));
+  const uniq = [];
+  for (const b of boxes) if (!uniq.some((u) => Math.abs(u.x + u.w / 2 - b.x - b.w / 2) < u.w * 0.5 && Math.abs(u.y + u.h / 2 - b.y - b.h / 2) < u.h * 0.5)) uniq.push(b);
+  if (!uniq.length) return detectLandmarks(rgb);       // last resort: landmark model on the whole photo
+  const b = uniq[0];
+  // landmarks on a crop where the face fills the frame (accurate for small faces too)
+  const side = Math.round(Math.max(b.w, b.h) * 2.6), cx = b.x + b.w / 2, cy = b.y + b.h / 2;
+  const x0 = Math.max(0, Math.round(cx - side / 2)), y0 = Math.max(0, Math.round(cy - side / 2));
+  const x1 = Math.min(W, x0 + side), y1 = Math.min(H, y0 + side);
+  const crop = rgb.roi(new cv.Rect(x0, y0, x1 - x0, y1 - y0)).clone();
+  const got = detectLandmarks(crop); crop.delete();
+  if (!got) return detectLandmarks(rgb);
+  return { lm: got.lm.map((p) => [p[0] + x0, p[1] + y0]), n: uniq.length };
+}
+
+// A face found the right way up sits on the person, with the body (shoulders) below it rather than above.
+// (The face model reads upside-down faces as upright garbage, so this check catches wrong orientations.)
+function plausibleUpright(lm, aF) {
+  const W = aF.cols, H = aF.rows, A = aF.data32F;
+  // eyes must be roughly level (no usable photo is tilted more than 45 degrees)
+  const ea = lm[468], eb = lm[473];
+  if (Math.abs(Math.atan2(eb[1] - ea[1], eb[0] - ea[0])) > Math.PI / 4) return false;
+  const fx = (lm[1][0] | 0), fy = (lm[1][1] | 0);
+  if (fx < 0 || fy < 0 || fx >= W || fy >= H || A[fy * W + fx] < 0.5) return false;
+  const top = Math.min(...lm.map((p) => p[1])), bottom = lm[152][1];
+  let above = 0, below = 0;
+  for (let y = 0; y < H; y += 2) for (let x = 0; x < W; x += 2) {
+    if (A[y * W + x] < 0.5) continue;
+    if (y < top) above++; else if (y > bottom) below++;
+  }
+  return below >= above * 0.6;
+}
+
 // ------------------------------------------------------------------ stage 1
+const WORK_FACE = 560;          // working resolution: ~560 px across the face (sharp enough for any document)
+
 export async function analyze(blob, quarterTurns = null) {
+  let T0 = performance.now(); const tl = (n) => { if (DEBUG) { const t1 = performance.now(); console.log(`[ppg] ${n} ${Math.round(t1 - T0)}ms`); T0 = t1; } };
   const canvas = await fileToCanvas(blob);
-  let rgb = canvasToRgbMat(canvas);
-  let alpha = await personMask(rgb);
-  const k = quarterTurns === null ? bodyEdge(alpha) : ((quarterTurns % 4) + 4) % 4;
-  rgb = rotateQuarter(rgb, k); alpha = rotateQuarter(alpha, k);
-  let found;
-  try { found = detectLandmarks(rgb); } catch (e) { rgb.delete(); alpha.delete(); throw e; }
-  const { lm, n } = found;
-  const xs = FACE_OVAL.map((i) => lm[i][0]);
-  const faceW = Math.max(...xs) - Math.min(...xs);
-  await headPass(rgb, alpha, lm, faceW);          // second, close-up pass for hair and head edges
-  alpha = refineAlpha(rgb, alpha);
-  const bgEst = estimateBackground(rgb, alpha);
-  alpha = cleanEdgeAlpha(rgb, alpha, bgEst);
-  alpha = removeShadows(rgb, alpha, bgEst, lm, faceW);
-  alpha = shadowRim(rgb, alpha);
+  const rgb0 = canvasToRgbMat(canvas); tl("load");
+  const aF0 = await personMaskF(rgb0); tl("model");
+  // orientation: try the photo as it is first, then the orientation the body suggests, then the rest
+  const order = quarterTurns !== null ? [((quarterTurns % 4) + 4) % 4] : [...new Set([0, bodyEdgeF(aF0), 1, 2, 3])];
+  let rgb = null, aF = null, found = null, k = 0;
+  for (const kk of order) {
+    const r = kk ? rotateQuarter(rgb0.clone(), kk) : rgb0.clone();
+    const a = kk ? rotateQuarter(aF0.clone(), kk) : aF0.clone();
+    const f = findFace(r, a);
+    if (f && (quarterTurns !== null || plausibleUpright(f.lm, a))) { rgb = r; aF = a; found = f; k = kk; break; }
+    r.delete(); a.delete();
+  }
+  rgb0.delete(); aF0.delete(); tl("face");
+  if (!found) throw new PhotoError("No face detected. Use a clear, front-facing photo.");
+  let { lm, n } = found;
+  const ovalW = () => { const xs = FACE_OVAL.map((i) => lm[i][0]); return Math.max(...xs) - Math.min(...xs); };
+  let faceW = ovalW();
+  // work at ~560 px across the face: big phone photos get much faster, small ones are not blown up
+  const sc = Math.min(1, WORK_FACE / faceW);
+  if (sc < 0.98) {
+    const size = new cv.Size(Math.round(rgb.cols * sc), Math.round(rgb.rows * sc));
+    const r2 = new cv.Mat(); cv.resize(rgb, r2, size, 0, 0, cv.INTER_AREA); rgb.delete(); rgb = r2;
+    const a2 = new cv.Mat(); cv.resize(aF, a2, size, 0, 0, cv.INTER_AREA); aF.delete(); aF = a2;
+    lm = lm.map((p) => [p[0] * sc, p[1] * sc]); faceW = ovalW();
+  }
+  const snap = (name, m) => { if (DEBUG) { const v = new cv.Mat(); if (m.type() === cv.CV_32F) m.convertTo(v, cv.CV_8U, 255); else m.copyTo(v); (self.PPG_STAGES ||= {})[name] = matToCanvas(v).toDataURL("image/png"); v.delete(); } };
+  snap("1_model", aF);
+  tl("scale"); await headPassF(rgb, aF, lm, faceW); snap("2_headpass", aF); tl("headpass");
+  // edges: colour guided filter, then a gentle contrast curve (no hard thresholds anywhere)
+  const rad = Math.max(2, Math.round(faceW * 0.012));
+  const g = guidedMatte(rgb, aF, rad, 4e-4); aF.delete(); aF = g;
+  const AF = aF.data32F; for (let i = 0; i < AF.length; i++) AF[i] = smoothstep(0.1, 0.9, AF[i]);
+  keepLargestF(aF); snap("3_refined", aF); tl("guided");
+  let alpha = new cv.Mat(); aF.convertTo(alpha, cv.CV_8U, 255); aF.delete();
+  const bgEst = estimateBackground(rgb, alpha); tl("bgEst");
+  const zr = Math.max(2, Math.round(faceW * 0.01));
+  cleanEdgeSoft(rgb, alpha, bgEst, zr); snap("4_cleanedge", alpha); tl("cleanEdge");
+  alpha = removeShadows(rgb, alpha, bgEst, lm, faceW); snap("5_shadows", alpha); tl("shadows");
+  shadowRimSoft(rgb, alpha, zr); snap("6_rim", alpha); tl("rim");
   const warnings = [];
   if (k && quarterTurns === null) warnings.push(`Photo was sideways/upside-down - auto-rotated ${k * 90}°.`);
   if (n > 1) warnings.push("More than one face found - using the largest one.");
@@ -452,7 +580,7 @@ function skinMask(a, roi, roiRgb) {
   const k = oddK(a.faceW * 0.035);
   const se = t(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(k, k)));
   cv.dilate(holes, holes, se);
-  for (let i = 0; i < m.data.length; i++) if (holes.data[i]) m.data[i] = 0;
+  { const MD = m.data, HD = holes.data; for (let i = 0; i < MD.length; i++) if (HD[i]) MD[i] = 0; }
   cv.erode(m, m, se);
   // texture gate (computed at reduced resolution - it is a smooth map anyway)
   const sc = Math.min(1, 300 / a.faceW);
@@ -462,10 +590,10 @@ function skinMask(a, roi, roiRgb) {
   const L = t(new cv.Mat()); gray.convertTo(L, cv.CV_32F);
   const Lb = t(new cv.Mat()); cv.GaussianBlur(L, Lb, new cv.Size(0, 0), Math.max(1, 2.0 * sc));
   const hp2 = t(new cv.Mat(L.rows, L.cols, cv.CV_32F));
-  for (let i = 0; i < hp2.data32F.length; i++) { const v = L.data32F[i] - Lb.data32F[i]; hp2.data32F[i] = v * v; }
+  { const HP = hp2.data32F, LD = L.data32F, LBD = Lb.data32F; for (let i = 0; i < HP.length; i++) { const v = LD[i] - LBD[i]; HP[i] = v * v; } }
   const texS = t(new cv.Mat()); cv.GaussianBlur(hp2, texS, new cv.Size(0, 0), Math.max(1.5, (a.faceW / 40) * sc));
   const tex = t(new cv.Mat()); cv.resize(texS, tex, new cv.Size(roi.width, roi.height), 0, 0, cv.INTER_LINEAR);
-  const inside = []; for (let i = 0; i < m.data.length; i += 7) if (m.data[i]) inside.push(Math.sqrt(tex.data32F[i]));
+  const inside = []; { const MD = m.data, TD = tex.data32F; for (let i = 0; i < MD.length; i += 7) if (MD[i]) inside.push(Math.sqrt(TD[i])); }
   if (inside.length) {
     inside.sort((x, y) => x - y);
     const ref = inside[Math.floor(inside.length * 0.3)], hi = ref * 2.4, span = Math.max(ref * 1.2, 1e-3);
@@ -518,7 +646,7 @@ function fixBlemishes(a, img, smask, strength) {
     keep[i] = ar >= 2 && ar <= maxArea && Math.max(bw, bh) < 3.5 * Math.max(1, Math.min(bw, bh)) ? 1 : 0;
   }
   const spots = t(new cv.Mat(L.rows, L.cols, cv.CV_8UC1)); let any = false;
-  const lb = lab2.data32S; for (let i = 0; i < lb.length; i++) { const v = keep[lb[i]] ? 255 : 0; spots.data[i] = v; if (v) any = true; }
+  const lb = lab2.data32S, SP = spots.data; for (let i = 0; i < lb.length; i++) { const v = keep[lb[i]] ? 255 : 0; SP[i] = v; if (v) any = true; }
   if (any) {
     const se = t(cv.Mat.ones(5, 5, cv.CV_8U)); cv.dilate(spots, spots, se);
     const out = t(new cv.Mat()); cv.inpaint(img, spots, out, 5, cv.INPAINT_TELEA); out.copyTo(img);
@@ -555,9 +683,9 @@ function skinExposure(img, roi, smaskRoi, alpha, mode) {
   const D = img.data, n = img.rows * img.cols, cols = img.cols;
   const Y = t(new cv.Mat(img.rows, cols, cv.CV_8UC1)), Yd = Y.data;
   for (let i = 0, p = 0; i < n; i++, p += 3) Yd[i] = (D[p] * 77 + D[p + 1] * 150 + D[p + 2] * 29) >> 8;
-  const vals = [];
+  const vals = [], SMR = smaskRoi.data;
   for (let y = 0; y < roi.height; y += 2) for (let x = 0; x < roi.width; x += 2)
-    if (smaskRoi.data[y * roi.width + x] > 128) vals.push(Yd[(y + roi.y) * cols + x + roi.x]);
+    if (SMR[y * roi.width + x] > 128) vals.push(Yd[(y + roi.y) * cols + x + roi.x]);
   if (!vals.length) { t.free(); return null; }
   vals.sort((p, q) => p - q);
   const med = vals[vals.length >> 1];
@@ -569,12 +697,12 @@ function skinExposure(img, roi, smaskRoi, alpha, mode) {
   const lut = new Float32Array(256);
   for (let i = 0; i < 256; i++) lut[i] = Math.pow(i / 255, gamma) * 255;
   const Yg = t(new cv.Mat(img.rows, cols, cv.CV_8UC1));
-  for (let i = 0; i < n; i++) Yg.data[i] = Math.min(255, Math.round(lut[Yd[i]]));
+  const YG = Yg.data; for (let i = 0; i < n; i++) YG[i] = Math.min(255, Math.round(lut[Yd[i]]));
   const clahe = new cv.CLAHE(1.6, new cv.Size(8, 8)); const Yc = t(new cv.Mat()); clahe.apply(Yg, Yc); clahe.delete();
-  const W = alpha.data;
+  const W = alpha.data, YG2 = Yg.data, YC2 = Yc.data;
   for (let i = 0, p = 0; i < n; i++, p += 3) {
     const w = W[i] / 255; if (!w) continue;
-    const y0 = Math.max(1, Yd[i]), ny = Yg.data[i] * 0.7 + Yc.data[i] * 0.3;
+    const y0 = Math.max(1, Yd[i]), ny = YG2[i] * 0.7 + YC2[i] * 0.3;
     const gain = 1 + (Math.min(3, ny / y0) - 1) * w;
     D[p] = Math.min(255, D[p] * gain); D[p + 1] = Math.min(255, D[p + 1] * gain); D[p + 2] = Math.min(255, D[p + 2] * gain);
   }
@@ -674,7 +802,8 @@ function crownY(a, R, angle, cx, halfBand, foreheadY) {
   cv.warpAffine(a.alpha, ar, Rm, new cv.Size(a.alpha.cols, a.alpha.rows), cv.INTER_NEAREST, cv.BORDER_CONSTANT, new cv.Scalar(0));
   const w = ar.cols, x0 = Math.max(0, Math.floor(cx - halfBand)), x1 = Math.min(w, Math.floor(cx + halfBand));
   let row = -1;
-  outer: for (let y = 0; y < ar.rows; y++) for (let x = x0; x < x1; x++) if (ar.data[y * w + x] > 127) { row = y; break outer; }
+  const AR = ar.data;
+  outer: for (let y = 0; y < ar.rows; y++) for (let x = x0; x < x1; x++) if (AR[y * w + x] > 127) { row = y; break outer; }
   t.free();
   const v = row >= 0 && row < foreheadY ? row : null;
   a.crownCache.set(key, v);
@@ -697,6 +826,7 @@ export function computeTransform(a, spec, adj) {
   const crownCut = crown <= 1;
   if (crownCut) crown = Math.min(crown, est);
   const headSrc = chinY - crown;
+  if (DEBUG) console.log("[ppg] transform", JSON.stringify({ faceW: Math.round(a.faceW), nose: lmR[NOSE_TIP].map(Math.round), chinY: Math.round(chinY), crown: Math.round(crown), foreheadY: Math.round(foreheadY), size: [a.rgb.cols, a.rgb.rows] }));
   const headTarget = (spec.head_min_mm + spec.head_max_mm) / 2;
   const s = (mm2px(headTarget) / headSrc) * adj.zoom;
   const eyeSrcY = (mean(IRIS_A.map((i) => lmR[i]))[1] + mean(IRIS_B.map((i) => lmR[i]))[1]) / 2;
@@ -742,14 +872,25 @@ function tone(img, mask, adj) {
 export function render(a, prep, spec, adj) {
   const t = tracker();
   const { M, W, H, meas } = computeTransform(a, spec, adj);
-  const Mm = t(cv.matFromArray(2, 3, cv.CV_64F, M.flat()));
-  const out = new cv.Mat();
+  // When the photo is being shrunk, render at 2-3x the final size and shrink with area averaging:
+  // smooth, clean edges instead of the jagged steps a direct resample leaves.
+  const scale = Math.hypot(M[0][0], M[1][0]);
+  const ss = scale < 0.85 ? Math.min(3, Math.ceil(1 / scale)) : 1;
+  const Ms = M.map((row) => row.map((v) => v * ss));
+  const Mm = t(cv.matFromArray(2, 3, cv.CV_64F, Ms.flat()));
+  const big = new cv.Size(W * ss, H * ss), fin = new cv.Size(W, H);
+  const interp = ss > 1 ? cv.INTER_LINEAR : cv.INTER_CUBIC;
+  let out = new cv.Mat();
   let am = null;
   if (prep.removeBg) {
-    cv.warpAffine(prep.ext, out, Mm, new cv.Size(W, H), cv.INTER_CUBIC, cv.BORDER_CONSTANT, new cv.Scalar(255, 255, 255, 255));
-    am = t(new cv.Mat()); cv.warpAffine(prep.extAlpha, am, Mm, new cv.Size(W, H), cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar(0));
+    cv.warpAffine(prep.ext, out, Mm, big, interp, cv.BORDER_CONSTANT, new cv.Scalar(255, 255, 255, 255));
+    am = t(new cv.Mat()); cv.warpAffine(prep.extAlpha, am, Mm, big, cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar(0));
   } else {
-    cv.warpAffine(prep.img, out, Mm, new cv.Size(W, H), cv.INTER_CUBIC, cv.BORDER_REPLICATE, new cv.Scalar());
+    cv.warpAffine(prep.img, out, Mm, big, interp, cv.BORDER_REPLICATE, new cv.Scalar());
+  }
+  if (ss > 1) {
+    const o2 = new cv.Mat(); cv.resize(out, o2, fin, 0, 0, cv.INTER_AREA); out.delete(); out = o2;
+    if (am) { const a2 = t(new cv.Mat()); cv.resize(am, a2, fin, 0, 0, cv.INTER_AREA); am = a2; }
   }
   tone(out, am, adj);
   t.free();

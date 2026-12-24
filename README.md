@@ -92,7 +92,7 @@ js/app.js                 UI
 sw.js                     offline cache + multi-threading headers
 data/countries.json       passport sizes
 coupons/                  built-in coupons (+ manifest.json)
-models/                   face landmark model, background-removal model (u2net human seg, 8-bit, split in 3 parts)
+models/                   face detector + face landmark models, background-removal model (u2net human seg, 8-bit, split in 3 parts)
 vendor/                   OpenCV.js, MediaPipe, ONNX Runtime Web, Anthropic SDK
 ```
 
