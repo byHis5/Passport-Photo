@@ -480,6 +480,7 @@ function recoverStrands(rgb, a8, bgEst, lm, faceW) {
     cv.threshold(hs, hs, 200, 255, cv.THRESH_BINARY);
     const kn = Math.round(faceW * q * 0.13) * 2 + 1, kk = t(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(kn, kn)));
     cv.morphologyEx(hs, hs, cv.MORPH_OPEN, t(cv.Mat.ones(2, 2, cv.CV_8U))); cv.dilate(hs, hs, kk); cv.resize(hs, near, new cv.Size(W, H), 0, 0, cv.INTER_NEAREST);
+    if (settled) for (const z of settled) { const Q = near.data; for (let y = 0, i = 0; y < z.h; y++) for (let x = 0; x < z.w; x++, i++) if (z.d[i]) Q[(y + z.y0) * W + x + z.x0] = 0; }
     // strong + connected weaker marks, long enough to be a hair
     const lo = Math.max(7, grain * 2 + 2), hi = lo * 1.8, cand = t(cv.Mat.zeros(H, W, cv.CV_8UC1));
     { const G = g8.data, C = wall.data, R = near.data, A = a8.data, D = cand.data; for (let i = 0; i < N; i++) if (R[i] && (A[i] > 200 || C[i] - G[i] > lo)) D[i] = 255; }
@@ -529,7 +530,7 @@ function dropLooseBits(rgb, a8, bgEst, faceW) {
         for (let i = 0, p = 0; i < L.length; i++, p += 3) if (L[i] && L[i] !== big) { const w = A[i]; wt[L[i]] += w; sum[L[i]] += w * (D[p] + D[p + 1] + D[p + 2]) / (B[p] + B[p + 1] + B[p + 2] + 1); } }
       for (let c = 1; c < n; c++) if (c !== big) {
         const len = Math.max(S[c * 5 + 2], S[c * 5 + 3]), pale = sum[c] / wt[c], thick = S[c * 5 + 4] / len;
-        const speck = level === 14 && len < faceW * 0.03 && pale > 0.35, patch = pale > 0.58 && thick > faceW * 0.007;
+        const speck = level === 14 && ((len < faceW * 0.03 && pale > 0.35) || len < faceW * 0.02), patch = pale > 0.58 && thick > faceW * 0.007;
         if (speck || patch) { drop[c] = 1; any = true; }
         if (DEBUG && len > faceW * 0.05) console.log("[ppg] loose", level, len, "pale", pale.toFixed(2), "thick", thick.toFixed(1), "at", S[c * 5], S[c * 5 + 1], drop[c]);
       }
@@ -568,9 +569,10 @@ function wallLight(rgb, a8) {
 //     the ear, jaw, neck and collar next to it, and the rest of the shadow is cut out along the real edge.
 // It can only remove, only below mid-ear, and never hair, clothes, accessories or the inside of the face.
 const PARTS = 512;
+let settled = null;                                        // areas already decided to be shadow: no hairs to look for there
 let clothing = null;                                       // where the parts model sees clothes (close-up area)
 function clearNeckShadows(rgb, a8, lm, faceW) {
-  const W = rgb.cols, H = rgb.rows; clothing = null;
+  const W = rgb.cols, H = rgb.rows; clothing = null; settled = null;
   const ox = FACE_OVAL.map((i) => lm[i][0]), oy = FACE_OVAL.map((i) => lm[i][1]);
   const cx = (Math.min(...ox) + Math.max(...ox)) / 2, cy = (Math.min(...oy) + Math.max(...oy)) / 2;
   const side = Math.round(faceW * 1.6), X = Math.round(cx - side / 2), Y = Math.round(lm[CHIN][1] - faceW * 1.3);
@@ -593,6 +595,7 @@ function clearNeckShadows(rgb, a8, lm, faceW) {
     const mHair = back(F[1]), mCloth = back(F[4]), mOther = back(F[5]), mPerson = back(F[1].map((v, i) => v + F[2][i] + F[3][i] + F[4][i]));
     { const near = t(new cv.Mat()), r = Math.max(3, Math.round(faceW * 0.02)) | 1; cv.dilate(mCloth, near, t(cv.Mat.ones(r, r, cv.CV_8U))); clothing = { x0, y0, w, h, d: near.data32F.slice() }; }
     const lab = t(new cv.Mat()); cv.cvtColor(crop, lab, cv.COLOR_RGB2Lab);
+    const before = t(a8.roi(new cv.Rect(x0, y0, w, h)).clone());
     const face = t(cv.Mat.zeros(h, w, cv.CV_8UC1));
     fillPolys(face, [FACE_OVAL.map((i) => [cx + (lm[i][0] - cx) * 0.88 - x0, cy + (lm[i][1] - cy) * 0.97 - y0])], 255);
     // the wall's own warmth: shadows beside skin are clearly warmer than the wall; grey or white clothing is not
@@ -666,8 +669,63 @@ function clearNeckShadows(rgb, a8, lm, faceW) {
         }
       }
     }
+    if (removed) snapToSkinEdge(crop, a8, before, { x0, y0, w, h, cx: cx - x0, yEar: Math.min(lm[234][1], lm[454][1]) - y0, faceW, hair: mHair, cloth: mCloth, other: mOther, face });
   } finally { t.free(); }
   return removed;
+}
+
+// The cut found above is approximate. Skin and the shadow beside it can be equally dark, but their tint differs:
+// in the shadow yellow clearly exceeds red, on skin the two are close. Both values are measured in this photo, then
+// the cut is moved to the line where the tint switches: leftover slivers go, skin that was cut too deep comes back.
+function snapToSkinEdge(crop, a8, before, o) {
+  const t = tracker(), { x0, y0, w, h, cx, yEar, faceW } = o, W = a8.cols, N = w * h;
+  try {
+    const sm = t(new cv.Mat()), lab = t(new cv.Mat());
+    cv.medianBlur(crop, sm, 5); cv.GaussianBlur(sm, sm, new cv.Size(0, 0), Math.max(0.8, faceW * 0.0022)); cv.cvtColor(sm, lab, cv.COLOR_RGB2Lab);
+    const ya = Math.max(0, Math.round(yEar)), now = t(a8.roi(new cv.Rect(x0, y0, w, h)).clone());
+    for (const sideSign of [-1, 1]) {
+      const inZone = (x, y) => { const d = (x - cx) * sideSign; return y >= ya && d > 0.2 * faceW && d < 0.66 * faceW; };
+      const gone = t(cv.Mat.zeros(h, w, cv.CV_8UC1));
+      { const G = gone.data, B = before.data, A = now.data; for (let y = ya, i = ya * w; y < h; y++) for (let x = 0; x < w; x++, i++) if (inZone(x, y) && B[i] > 200 && A[i] < 40) G[i] = 255; }
+      if (cv.countNonZero(gone) < faceW * faceW * 0.0006) continue;
+      const r = Math.max(3, Math.round(faceW * 0.045)), ring = t(new cv.Mat()); cv.dilate(gone, ring, t(cv.Mat.ones(2 * r + 1, 2 * r + 1, cv.CV_8U)));
+      const L = lab.data, G = gone.data, R = ring.data, B = before.data, A = now.data, H = o.hair.data32F, C = o.cloth.data32F, O = o.other.data32F, F = o.face.data;
+      const keep = (i) => F[i] || H[i] > 0.6 || C[i] > 0.3 || O[i] > 0.6;
+      const tint = (i) => L[i * 3 + 2] - L[i * 3 + 1];      // yellow minus red
+      const ds = [], dk = [], lk = [];
+      for (let y = ya, i = ya * w; y < h; y++) for (let x = 0; x < w; x++, i++) {
+        if (G[i]) ds.push(tint(i)); else if (R[i] && A[i] > 250 && H[i] < 0.4 && C[i] < 0.2) { dk.push(tint(i)); lk.push(L[i * 3]); }
+      }
+      if (ds.length < 50 || dk.length < 50) continue;
+      const q = (v, f) => v.sort((a, b) => a - b)[Math.floor((v.length - 1) * f)];
+      const shadow = q(ds, 0.6), skin = q(dk, 0.4), light = q(lk, 0.9);
+      if (DEBUG) console.log("[ppg] jaw", sideSign, "tint shadow", shadow, "skin", skin, "skin light", light);
+      if (shadow - skin < 4) continue;                       // tints too close: keep the first cut
+      const thr = skin + (shadow - skin) * 0.5;
+      const like = t(cv.Mat.zeros(h, w, cv.CV_8UC1)), K = like.data;
+      for (let y = ya, i = ya * w; y < h; y++) for (let x = 0; x < w; x++, i++) if (inZone(x, y) && !keep(i) && (tint(i) > thr || L[i * 3] > light + 30)) K[i] = 255;
+      cv.morphologyEx(like, like, cv.MORPH_OPEN, t(cv.Mat.ones(3, 3, cv.CV_8U)));
+      // spread from the background inwards, only through shadow-like pixels
+      const seen = new Uint8Array(N), stack = [], M = like.data;
+      for (let y = ya, i = ya * w; y < h; y++) for (let x = 0; x < w; x++, i++) if (M[i] && (B[i] < 60 || G[i])) { seen[i] = 1; stack.push(i); }
+      while (stack.length) { const i = stack.pop(), x = i % w; for (const n of [x ? i - 1 : -1, x < w - 1 ? i + 1 : -1, i - w, i + w]) if (n >= 0 && n < N && M[n] && !seen[n]) { seen[n] = 1; stack.push(n); } }
+      // person = not reached; bring back only solid areas, not crumbs
+      const person = t(new cv.Mat(h, w, cv.CV_8UC1)); { const P = person.data; for (let i = 0; i < N; i++) P[i] = B[i] > 127 && !seen[i] ? 255 : 0; }
+      const ko = Math.max(3, Math.round(faceW * 0.014)) | 1, solid = t(new cv.Mat());
+      cv.morphologyEx(person, solid, cv.MORPH_OPEN, t(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(ko, ko))));
+      { const l2 = t(new cv.Mat()), st = t(new cv.Mat()), ce = t(new cv.Mat()), n = cv.connectedComponentsWithStats(solid, l2, st, ce, 4, cv.CV_32S); let big = 1; for (let c = 2; c < n; c++) if (st.data32S[c * 5 + 4] > st.data32S[big * 5 + 4]) big = c; const D = l2.data32S, S = solid.data; for (let i = 0; i < N; i++) if (D[i] !== big) S[i] = 0; }
+      const m = t(new cv.Mat());
+      cv.GaussianBlur(solid, solid, new cv.Size(0, 0), Math.max(1, faceW * 0.011), 0, cv.BORDER_REPLICATE); cv.threshold(solid, solid, 127, 255, cv.THRESH_BINARY);   // a jaw is a smooth line: take out ripples
+      { const c = t(new cv.Mat()); cv.dilate(gone, c, t(cv.Mat.ones(5, 5, cv.CV_8U))); (settled ||= []).push({ x0, y0, w, h, d: c.data.slice() }); }
+      solid.convertTo(m, cv.CV_32F, 1 / 255); cv.GaussianBlur(m, m, new cv.Size(0, 0), Math.max(1, faceW * 0.0035), 0, cv.BORDER_REPLICATE);
+      const V = m.data32F, G2 = gone.data, R2 = ring.data, B2 = before.data, N2 = now.data, L2 = lab.data, H2 = o.hair.data32F, C2 = o.cloth.data32F, O2 = o.other.data32F, F2 = o.face.data, D = a8.data;
+      for (let y = ya, i = ya * w; y < h; y++) for (let x = 0; x < w; x++, i++) {
+        if (!inZone(x, y) || !R2[i] || F2[i] || H2[i] > 0.6 || C2[i] > 0.3 || O2[i] > 0.6) continue;
+        const v = Math.min(B2[i], Math.round(255 * smoothstep(0.3, 0.8, V[i]))), z = Math.min(1, (y - ya) / (0.04 * faceW));
+        D[(y + y0) * W + x + x0] = Math.round(N2[i] * (1 - z) + v * z);
+      }
+    }
+  } finally { t.free(); }
 }
 
 function bodyEdgeF(aF) {
