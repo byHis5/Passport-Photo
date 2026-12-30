@@ -48,7 +48,7 @@ function currentSpec() {
   return s;
 }
 function adjust() { const a = { auto_straighten: $("autoStraighten").checked }; ADJ.forEach((k) => (a[k] = +$(k).value)); return a; }
-function retouch() { return { removeBg: $("removeBg").checked, airbrush: +$("airbrush").value / 100, blemish: +$("blemish").value / 100, darkSkin: $("darkSkin").value }; }
+function retouch() { return { removeBg: $("removeBg").checked, airbrush: +$("airbrush").value / 100, blemish: +$("blemish").value / 100, darkSkin: $("darkSkin").value, studio: $("studio").checked }; }
 
 // ---------------------------------------------------------------- countries
 async function loadCountries() {
@@ -106,7 +106,7 @@ function healUnion() {
 
 function ensurePrepared() {
   const r = retouch();
-  const key = JSON.stringify([r.removeBg, Math.round(r.airbrush * 100), Math.round(r.blemish * 100), r.darkSkin, state.heal.length, state.alphaEdits.length]);
+  const key = JSON.stringify([r.removeBg, Math.round(r.airbrush * 100), Math.round(r.blemish * 100), r.darkSkin, r.studio, state.heal.length, state.alphaEdits.length]);
   if (state.prepKey === key && state.prep) return;
   if (state.alphaKey !== state.alphaEdits.length) { P.applyAlphaEdits(state.a, state.alphaEdits); state.alphaKey = state.alphaEdits.length; }
   P.freePrepared(state.prep);
@@ -126,6 +126,7 @@ function computeRender() {
   if (!m.head_ok) warnings.push(`Head height ${m.head_mm} mm is outside ${spec.head_min_mm.toFixed(0)}–${spec.head_max_mm.toFixed(0)} mm – adjust Head size.`);
   if (m.eye_ok === false) warnings.push(`Eye height ${m.eye_mm} mm is outside the allowed range – adjust Up / down.`);
   if (Math.abs(m.head_turn) > 0.08) warnings.push("Head looks turned to one side – the customer should face the camera squarely (retake).");
+  if (m.missing_mm > 4) warnings.push(`The photo ends too high on the chest: the bottom ${m.missing_mm} mm are filled in – step back or lower the camera and retake.`);
   if (m.crown_cut) warnings.push("Top of the head is cut off in the original photo – retake with more space above the head.");
   if (Math.abs(m.auto_rotation) > 12) warnings.push(`Head was tilted ${Math.round(m.auto_rotation)}° – check the result looks natural.`);
   state.last = { canvas, M: r.M, W: r.W, H: r.H, meas: m, warnings, notes: state.prep.notes, spec };
@@ -400,7 +401,7 @@ function init() {
   $("country").addEventListener("change", (e) => selectCountry(e.target.value));
   ["cW", "cH", "cHmin", "cHmax"].forEach((id) => $(id).addEventListener("input", () => scheduleRender()));
   document.querySelectorAll(".slider input[type=range]").forEach((el) => el.addEventListener("input", () => { syncOutputs(); if (el.id !== "brushSize") scheduleRender(); }));
-  ["removeBg", "darkSkin", "autoStraighten"].forEach((id) => $(id).addEventListener("change", () => scheduleRender(0)));
+  ["removeBg", "studio", "darkSkin", "autoStraighten"].forEach((id) => $(id).addEventListener("change", () => scheduleRender(0)));
   $("guides").addEventListener("change", drawOverlay);
   $("resetAdj").addEventListener("click", () => resetAdjust());
 

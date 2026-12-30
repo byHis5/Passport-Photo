@@ -409,6 +409,156 @@ function shadowRimSoft(rgb, a8, rad) {
   t.free();
 }
 
+// Coloured rim: near the outline a pixel can still be part old background (blue wall on white hair, cheek, collar).
+// Compare it with the person's own colour just inside the edge and the background's colour just outside: how far it
+// sits between the two is its share of background, and that share is taken out of the mask (the compositing step
+// then replaces exactly that much with white). Plain white walls leave no visible rim, so they are left alone.
+function removeEdgeTint(rgb, a8, bgEst, faceW) {
+  const t = tracker();
+  const W = rgb.cols, H = rgb.rows, N = W * H, R = Math.max(2, Math.round(faceW * 0.014));
+  const inner = t(new cv.Mat()), solid = t(new cv.Mat());
+  cv.threshold(a8, solid, 200, 255, cv.THRESH_BINARY);
+  const kr = t(cv.Mat.ones(2 * R + 1, 2 * R + 1, cv.CV_8U)); cv.erode(solid, inner, kr, new cv.Point(-1, -1), 1, cv.BORDER_REPLICATE);
+  const num = t(new cv.Mat(H, W, cv.CV_32FC3)), den = t(new cv.Mat(H, W, cv.CV_32F)), share = t(cv.Mat.zeros(H, W, cv.CV_32F));
+  const idx = [], own = [];                               // edge pixels and the person's own colour next to them
+  { const NM = num.data32F, DN = den.data32F, I = inner.data, D = rgb.data;
+    for (let i = 0, p = 0; i < N; i++, p += 3) { const w = I[i] ? 1 : 0; DN[i] = w; NM[p] = D[p] * w; NM[p + 1] = D[p + 1] * w; NM[p + 2] = D[p + 2] * w; } }
+  const sg = new cv.Size(0, 0); cv.GaussianBlur(num, num, sg, R * 0.9); cv.GaussianBlur(den, den, sg, R * 0.9);
+  { const NM = num.data32F, DN = den.data32F, I = inner.data, D = rgb.data, B = bgEst.data, A = a8.data, S = share.data32F;
+    for (let i = 0, p = 0; i < N; i++, p += 3) {
+      if (I[i] || !A[i] || DN[i] < 0.02) continue;
+      const br = B[p], bg = B[p + 1], bb = B[p + 2], mx = Math.max(br, bg, bb), mn = Math.min(br, bg, bb);
+      const matters = Math.min(1, Math.max((mx - mn - 14) / 30, (185 - mx) / 60)); if (matters <= 0) continue;
+      const fr = NM[p] / DN[i], fg = NM[p + 1] / DN[i], fb = NM[p + 2] / DN[i];
+      const vr = br - fr, vg = bg - fg, vb = bb - fb, len = vr * vr + vg * vg + vb * vb; if (len < 1600) continue;
+      const q = ((D[p] - fr) * vr + (D[p + 1] - fg) * vg + (D[p + 2] - fb) * vb) / len;
+      const near = 1 - smoothstep(0.15, 0.5, DN[i]);     // full effect at the very edge, none further in
+      S[i] = Math.min(1, Math.max(0, (q - 0.12) / 0.88)) * matters * near;
+      if (near > 0.02) { const y = (fr * 77 + fg * 150 + fb * 29) / 256; idx.push(i); own.push(fr - y, fg - y, fb - y, near * matters); }
+    } }
+  cv.GaussianBlur(share, share, sg, 0.8);
+  const S = share.data32F, A = a8.data;
+  for (let i = 0; i < N; i++) if (S[i] > 0.01) A[i] = Math.min(A[i], Math.round(255 * (1 - S[i])));
+  t.free();
+  return { idx: Uint32Array.from(idx), own: Float32Array.from(own) };
+}
+
+// Flyaway hairs and curls that stand alone against a plain wall. The mask models are too coarse for single strands,
+// so they are found directly: thin marks darker than the wall immediately around them, close to dark hair. Each
+// strand's mask is how dark it is between wall and hair, and the wall colour right beside it is stored with it, so
+// compositing gives the clean strand on white - no grey haze. On a textured background this is skipped.
+function recoverStrands(rgb, a8, bgEst, lm, faceW) {
+  const t = tracker(), W = rgb.cols, H = rgb.rows, N = W * H;
+  try {
+    const g = t(new cv.Mat()), g8 = t(new cv.Mat()), wall = t(new cv.Mat()), wallRgb = t(new cv.Mat());
+    cv.cvtColor(rgb, g, cv.COLOR_RGB2GRAY); cv.GaussianBlur(g, g8, new cv.Size(0, 0), Math.max(0.5, faceW / 900));
+    const k = Math.max(5, Math.round(faceW * 0.028)) | 1;
+    const ke = t(cv.Mat.ones(k, k, cv.CV_8U));               // square: separable, much faster
+    cv.morphologyEx(g8, wall, cv.MORPH_CLOSE, ke);
+    // dark hair, and how plain the wall is
+    const oy = FACE_OVAL.map((i) => lm[i][1]), ox = FACE_OVAL.map((i) => lm[i][0]);
+    const yMax = Math.min(H, Math.round(lm[CHIN][1] + faceW * 0.45)), faceTop = Math.min(...oy), fl = Math.min(...ox), fr = Math.max(...ox);
+    const hair = t(cv.Mat.zeros(H, W, cv.CV_8UC1)), hist = new Uint32Array(256), noise = new Uint32Array(256); let nh = 0, nn = 0;
+    {
+      const G = g8.data, C = wall.data, A = a8.data, B = bgEst.data, HD = hair.data;
+      for (let y = 0; y < yMax; y++) for (let x = 0; x < W; x++) {
+        const i = y * W + x;
+        if (A[i] > 230) {
+          const inFace = y > faceTop && x > fl && x < fr;
+          if (!inFace && G[i] < 95 && G[i] < B[i * 3 + 1] * 0.5) { HD[i] = 255; hist[G[i]]++; nh++; }
+        } else if (A[i] < 3) { noise[C[i] - G[i]]++; nn++; }
+      }
+    }
+    if (nh < faceW * faceW * 0.01 || nn < 500) return 0;
+    const pct = (h, n, f) => { let c = 0; for (let v = 0; v < 256; v++) { c += h[v]; if (c >= n * f) return v; } return 255; };
+    const dark = pct(hist, nh, 0.5), grain = pct(noise, nn, 0.8);
+    if (DEBUG) console.log("[ppg] strands: hair", dark, "wall grain", grain);
+    if (grain > 9) return 0;                                                 // patterned wall / outdoors
+    // area around the hair, worked out on a small copy (fast)
+    const q = Math.min(1, 100 / faceW), near = t(new cv.Mat()), hs = t(new cv.Mat());
+    cv.resize(hair, hs, new cv.Size(Math.max(1, Math.round(W * q)), Math.max(1, Math.round(H * q))), 0, 0, cv.INTER_AREA);
+    cv.threshold(hs, hs, 200, 255, cv.THRESH_BINARY);
+    const kn = Math.round(faceW * q * 0.13) * 2 + 1, kk = t(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(kn, kn)));
+    cv.morphologyEx(hs, hs, cv.MORPH_OPEN, t(cv.Mat.ones(2, 2, cv.CV_8U))); cv.dilate(hs, hs, kk); cv.resize(hs, near, new cv.Size(W, H), 0, 0, cv.INTER_NEAREST);
+    // strong + connected weaker marks, long enough to be a hair
+    const lo = Math.max(7, grain * 2 + 2), hi = lo * 1.8, cand = t(cv.Mat.zeros(H, W, cv.CV_8UC1));
+    { const G = g8.data, C = wall.data, R = near.data, A = a8.data, D = cand.data; for (let i = 0; i < N; i++) if (R[i] && (A[i] > 200 || C[i] - G[i] > lo)) D[i] = 255; }
+    const lab = t(new cv.Mat()), st = t(new cv.Mat()), ce = t(new cv.Mat());
+    const n = cv.connectedComponentsWithStats(cand, lab, st, ce, 8, cv.CV_32S);
+    const rim = t(new cv.Mat()), er = Math.max(2, Math.round(faceW * 0.008)); cv.threshold(a8, rim, 230, 255, cv.THRESH_BINARY);
+    cv.morphologyEx(rim, rim, cv.MORPH_OPEN, ke); cv.dilate(rim, rim, t(cv.Mat.ones(2 * er + 1, 2 * er + 1, cv.CV_8U)));   // solid outline: already smooth
+    const peak = new Uint8Array(n), L = lab.data32S, S = st.data32S;
+    { const G = g8.data, C = wall.data; for (let i = 0; i < N; i++) if (L[i]) { const d = C[i] - G[i]; if (d > peak[L[i]]) peak[L[i]] = d; } }
+    const okC = new Uint8Array(n), minLen = faceW * 0.03;
+    for (let c = 1; c < n; c++) okC[c] = peak[c] > hi && Math.max(S[c * 5 + 2], S[c * 5 + 3]) > minLen ? 1 : 0;
+    cv.morphologyEx(rgb, wallRgb, cv.MORPH_CLOSE, t(cv.Mat.ones(k, k, cv.CV_8U))); cv.GaussianBlur(wallRgb, wallRgb, new cv.Size(0, 0), k * 0.3);
+    const soft = t(new cv.Mat()); cv.GaussianBlur(rgb, soft, new cv.Size(0, 0), Math.max(1, faceW * 0.003));
+    const K = clothing, isCloth = (i) => { if (!K) return false; const x = i % W - K.x0, y = ((i / W) | 0) - K.y0; return x >= 0 && y >= 0 && x < K.w && y < K.h ? K.d[y * K.w + x] > 0.25 : y >= K.h * 0.85; };
+    let count = 0;
+    const G = g.data, C = wall.data, A = a8.data, B = bgEst.data, V = wallRgb.data, R = near.data, rgbD = soft.data, E = rim.data;
+    for (let i = 0; i < N; i++) {
+      if (!R[i] || A[i] > 230 || C[i] < dark + 50) continue;
+      // is this just wall seen between strands (same tint as the wall, any shade)?
+      const p = i * 3, f = (rgbD[p] + rgbD[p + 1] + rgbD[p + 2]) / (B[p] + B[p + 1] + B[p + 2] + 1);
+      const off = Math.abs(rgbD[p] - B[p] * f) + Math.abs(rgbD[p + 1] - B[p + 1] * f) + Math.abs(rgbD[p + 2] - B[p + 2] * f);
+      const notWall = f > 0.5 && f < 1.15 ? Math.min(1, Math.max(0, (off - 14) / 14)) : 1;
+      if (!L[i] || !okC[L[i]]) {
+        if (A[i] && !E[i] && C[i] - G[i] <= lo && !isCloth(i)) A[i] = Math.round(A[i] * notWall);      // clear the haze
+        continue;
+      }
+      if (A[i] > 200) continue;
+      const v = Math.round(255 * Math.min(1, Math.max(0, C[i] - G[i] - grain * 0.7) / (C[i] - dark)));
+      if (v < 6 || (v <= A[i] && (E[i] || notWall > 0))) continue;
+      A[i] = v; B[p] = V[p]; B[p + 1] = V[p + 1]; B[p + 2] = V[p + 2]; count++;
+    }
+    return count;
+  } finally { t.free(); }
+}
+
+// Loose bits that are not attached to the person: dust-like specks, and pale patches such as the shadow of an
+// earring on the wall. Dark pieces (earrings) and thin lines (single hairs) stay.
+function dropLooseBits(rgb, a8, bgEst, faceW) {
+  for (const level of [90, 14]) {                            // 90: patches joined to the person only by faint haze
+    const t = tracker(), m = t(new cv.Mat()), lab = t(new cv.Mat()), st = t(new cv.Mat()), ce = t(new cv.Mat());
+    cv.threshold(a8, m, level, 255, cv.THRESH_BINARY);
+    const n = cv.connectedComponentsWithStats(m, lab, st, ce, 8, cv.CV_32S);
+    if (n > 2) {
+      const sum = new Float64Array(n), wt = new Float64Array(n), S = st.data32S, drop = new Uint8Array(n); let any = false;
+      let big = 1; for (let c = 2; c < n; c++) if (S[c * 5 + 4] > S[big * 5 + 4]) big = c;
+      { const L = lab.data32S, D = rgb.data, B = bgEst.data, A = a8.data;
+        for (let i = 0, p = 0; i < L.length; i++, p += 3) if (L[i] && L[i] !== big) { const w = A[i]; wt[L[i]] += w; sum[L[i]] += w * (D[p] + D[p + 1] + D[p + 2]) / (B[p] + B[p + 1] + B[p + 2] + 1); } }
+      for (let c = 1; c < n; c++) if (c !== big) {
+        const len = Math.max(S[c * 5 + 2], S[c * 5 + 3]), pale = sum[c] / wt[c], thick = S[c * 5 + 4] / len;
+        const speck = level === 14 && len < faceW * 0.03 && pale > 0.35, patch = pale > 0.58 && thick > faceW * 0.007;
+        if (speck || patch) { drop[c] = 1; any = true; }
+        if (DEBUG && len > faceW * 0.05) console.log("[ppg] loose", level, len, "pale", pale.toFixed(2), "thick", thick.toFixed(1), "at", S[c * 5], S[c * 5 + 1], drop[c]);
+      }
+      if (any) {                                             // include the soft halo around each dropped patch
+        const X = t(cv.Mat.zeros(a8.rows, a8.cols, cv.CV_8UC1)); { const L = lab.data32S, Y = X.data; for (let i = 0; i < L.length; i++) if (drop[L[i]]) Y[i] = 255; }
+        if (level > 14) cv.dilate(X, X, t(cv.Mat.ones(9, 9, cv.CV_8U)));
+        const L = lab.data32S, Y = X.data, A = a8.data; for (let i = 0; i < L.length; i++) if (Y[i] && (!L[i] || drop[L[i]])) A[i] = 0;
+      }
+    }
+    t.free();
+  }
+}
+
+// Colour of the room light, read from the wall. Only trusted when the wall really is (nearly) white or grey.
+function wallLight(rgb, a8) {
+  const D = rgb.data, A = a8.data, N = A.length, st = Math.max(1, Math.floor(N / 60000)), px = [];
+  for (let i = 0; i < N; i += st) if (A[i] < 3) px.push([D[i * 3], D[i * 3 + 1], D[i * 3 + 2]]);
+  if (px.length < 500) return null;
+  px.sort((p, q) => (q[0] + q[1] + q[2]) - (p[0] + p[1] + p[2]));
+  const lit = px.slice(Math.floor(px.length * 0.1), Math.floor(px.length * 0.6));      // skip glare and shadows
+  const m = [0, 1, 2].map((c) => lit.reduce((q, p) => q + p[c], 0) / lit.length), g = (m[0] + m[1] + m[2]) / 3;
+  const sd = Math.sqrt(lit.reduce((q, p) => q + ((p[0] + p[1] + p[2]) / 3 - g) ** 2, 0) / lit.length);
+  const cast = (Math.max(...m) - Math.min(...m)) / g;
+  if (DEBUG) console.log('[ppg] wall', Math.round(g), 'spread', sd.toFixed(1), 'tint', cast.toFixed(2));
+  const plain = g > 100 && sd <= 24 && cast < 0.2;                                    // studio-like wall of any light colour
+  if (g < 130 || g > 250 || sd > 22 || cast > 0.12) return { gain: null, cast, plain };                       // painted or uneven wall
+  return { gain: m.map((v) => 1 + (Math.min(1.12, Math.max(0.88, g / v)) - 1) * 0.5), cast, plain };     // half: the paint may be slightly cream itself
+}
+
 // Shadows in the pockets under the ears and beside the neck. They are often as dark as skin and tinted brown by
 // light bouncing off it, so no fixed colour rule can tell them apart - and the main model counts them as person.
 //  1. A second model that labels hair / skin / clothes / accessories / background looks at a close-up of the face
@@ -418,8 +568,9 @@ function shadowRimSoft(rgb, a8, rad) {
 //     the ear, jaw, neck and collar next to it, and the rest of the shadow is cut out along the real edge.
 // It can only remove, only below mid-ear, and never hair, clothes, accessories or the inside of the face.
 const PARTS = 512;
+let clothing = null;                                       // where the parts model sees clothes (close-up area)
 function clearNeckShadows(rgb, a8, lm, faceW) {
-  const W = rgb.cols, H = rgb.rows;
+  const W = rgb.cols, H = rgb.rows; clothing = null;
   const ox = FACE_OVAL.map((i) => lm[i][0]), oy = FACE_OVAL.map((i) => lm[i][1]);
   const cx = (Math.min(...ox) + Math.max(...ox)) / 2, cy = (Math.min(...oy) + Math.max(...oy)) / 2;
   const side = Math.round(faceW * 1.6), X = Math.round(cx - side / 2), Y = Math.round(lm[CHIN][1] - faceW * 1.3);
@@ -440,9 +591,26 @@ function clearNeckShadows(rgb, a8, lm, faceW) {
       return t(big.roi(new cv.Rect(x0 - X, y0 - Y, w, h)).clone());
     };
     const mHair = back(F[1]), mCloth = back(F[4]), mOther = back(F[5]), mPerson = back(F[1].map((v, i) => v + F[2][i] + F[3][i] + F[4][i]));
+    { const near = t(new cv.Mat()), r = Math.max(3, Math.round(faceW * 0.02)) | 1; cv.dilate(mCloth, near, t(cv.Mat.ones(r, r, cv.CV_8U))); clothing = { x0, y0, w, h, d: near.data32F.slice() }; }
     const lab = t(new cv.Mat()); cv.cvtColor(crop, lab, cv.COLOR_RGB2Lab);
     const face = t(cv.Mat.zeros(h, w, cv.CV_8UC1));
     fillPolys(face, [FACE_OVAL.map((i) => [cx + (lm[i][0] - cx) * 0.88 - x0, cy + (lm[i][1] - cy) * 0.97 - y0])], 255);
+    // the wall's own warmth: shadows beside skin are clearly warmer than the wall; grey or white clothing is not
+    let wb = 0, wn = 0; { const L = lab.data, A = a8.data; for (let y = 0; y < h; y += 3) for (let x = 0; x < w; x += 3) if (A[(y + y0) * W + x + x0] < 3) { wb += L[(y * w + x) * 3 + 2] - 128; wn++; } }
+    wb = wn > 50 ? wb / wn : 0;
+    const cheek = [50, 280, 205, 425].map((i) => { const x = Math.min(w - 1, Math.max(0, Math.round(lm[i][0] - x0))), y = Math.min(h - 1, Math.max(0, Math.round(lm[i][1] - y0))); return lab.data[(y * w + x) * 3]; }).sort((p, q) => p - q);
+    if (cheek[1] < 140) {                                    // darker skin: a pale cream fringe can only be lit-up shadow
+      const fr = t(cv.Mat.zeros(h, w, cv.CV_32F)), yE = Math.round((lm[234][1] + lm[454][1]) / 2 - y0), lim = cheek[1] + 40;
+      { const L = lab.data, P = fr.data32F, FD = face.data, Hr = mHair.data32F, C = mCloth.data32F, O = mOther.data32F;
+        for (let y = Math.max(0, yE); y < h; y++) for (let x = 0; x < w; x++) {
+          const i = y * w + x, l = L[i * 3], a = L[i * 3 + 1] - 128, b = L[i * 3 + 2] - 128;
+          if (Math.abs(x + x0 - cx) > 0.66 * faceW || FD[i] || Hr[i] > 0.5 || C[i] > 0.25 || O[i] > 0.6 || l < lim || a > 12 || b < wb + 2.5 || b < a * 1.15) continue;
+          P[i] = 1;
+        } }
+      cv.GaussianBlur(fr, fr, new cv.Size(0, 0), Math.max(0.8, faceW * 0.002));
+      const P = fr.data32F, A = a8.data;
+      for (let i = 0; i < P.length; i++) if (P[i] > 0.05) { const j = (((i / w) | 0) + y0) * W + (i % w) + x0; const v = Math.round(A[j] * (1 - smoothstep(0.15, 0.7, P[i]))); if (A[j] > 127 && v <= 127) removed++; A[j] = v; }
+    }
     for (const [xa, xb, ear] of [[0, cx - 0.28 * faceW - x0, lm[234][1]], [cx + 0.28 * faceW - x0, w, lm[454][1]]]) {
       const rx = Math.max(0, Math.round(xa)), ry = Math.max(0, Math.round(ear - 0.12 * faceW - y0)), rw = Math.min(w, Math.round(xb)) - rx, rh = h - ry;
       if (rw < 12 || rh < 12) continue;
@@ -452,16 +620,16 @@ function clearNeckShadows(rgb, a8, lm, faceW) {
         const SD = seed.data, CD = core.data, KD = keep.data;
         for (let y = 0, q = 0; y < rh; y++) for (let x = 0; x < rw; x++, q++) {
           const i = (y + ry) * w + x + rx, a = L[i * 3 + 1] - 128, b = L[i * 3 + 2] - 128, l = L[i * 3];
-          const tan = l > 50 && l < 225 && a < 14 && b > -3 && b < 45 && b >= a * 1.15;       // possible shadow colour
+          const tan = l > 50 && l < 225 && a < 14 && b > -3 && b < 45 && b >= a * 1.15 && b > wb + 3.5;       // possible shadow colour
           const accessory = O[i] > 0.6 || (O[i] > 0.35 && !tan);
-          SD[q] = A[(y + ry + y0) * W + x + rx + x0] > 200 && P[i] < 0.6 && !FD[i] && !accessory ? 255 : 0;
+          SD[q] = A[(y + ry + y0) * W + x + rx + x0] > 200 && P[i] < 0.6 && !FD[i] && !accessory && tan ? 255 : 0;
           CD[q] = P[i] > 0.93 ? 255 : 0;
           KD[q] = FD[i] || Hr[i] > 0.6 || C[i] > 0.6 || accessory ? 255 : 0;
         }
       }
       const k3 = t(cv.Mat.ones(3, 3, cv.CV_8U)); cv.morphologyEx(seed, seed, cv.MORPH_OPEN, k3);
       const ns = cv.countNonZero(seed) / (faceW * faceW);
-      if (ns < 0.0012 || ns > 0.12) continue;                // no shadow here / far too big to be one
+      if (ns < 0.0004 || ns > 0.12) continue;                // no shadow here / far too big to be one
       const ck = Math.max(3, Math.round(faceW * 0.05));
       cv.erode(core, core, t(cv.Mat.ones(ck, ck, cv.CV_8U)), new cv.Point(-1, -1), 1, cv.BORDER_REPLICATE);
       const sc = Math.min(1, 300 / faceW), sz = new cv.Size(Math.max(8, Math.round(rw * sc)), Math.max(8, Math.round(rh * sc)));
@@ -479,6 +647,13 @@ function clearNeckShadows(rgb, a8, lm, faceW) {
       cv.grabCut(small, tm, new cv.Rect(0, 0, 1, 1), t(new cv.Mat()), t(new cv.Mat()), 3, cv.GC_INIT_WITH_MASK);
       const fgS = t(new cv.Mat(tm.rows, tm.cols, cv.CV_32F));
       { const T = tm.data, G = fgS.data32F; for (let i = 0; i < G.length; i++) G[i] = T[i] & 1; }   // (probable) person = 1
+      {                                                      // never clear anything that is not warmer than the wall
+        const sl = t(new cv.Mat()); cv.cvtColor(small, sl, cv.COLOR_RGB2Lab); cv.GaussianBlur(sl, sl, new cv.Size(3, 3), 0);
+        const cool = t(new cv.Mat(tm.rows, tm.cols, cv.CV_8UC1));
+        { const L = sl.data, K = cool.data; for (let i = 0; i < K.length; i++) K[i] = L[i * 3 + 2] - 128 < wb + 2.5 ? 255 : 0; }
+        const ks = Math.max(3, Math.round(faceW * sc * 0.016)); cv.morphologyEx(cool, cool, cv.MORPH_OPEN, t(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(ks, ks))));   // real areas, not the blend along an edge
+        const K = cool.data, G = fgS.data32F; for (let i = 0; i < G.length; i++) if (K[i]) G[i] = 1;
+      }
       const fg = t(new cv.Mat()); cv.resize(fgS, fg, new cv.Size(rw, rh), 0, 0, cv.INTER_LINEAR);
       cv.GaussianBlur(fg, fg, new cv.Size(0, 0), Math.max(1, faceW * 0.009), 0, cv.BORDER_REPLICATE);   // smooth cut line
       const A = a8.data, G = fg.data32F, FD = face.data;
@@ -486,7 +661,7 @@ function clearNeckShadows(rgb, a8, lm, faceW) {
         const z = Math.min(1, y / (0.08 * faceW));           // ease in around mid-ear
         for (let x = 0; x < rw; x++, q++) {
           if (FD[(y + ry) * w + x + rx]) continue;
-          const i = (y + ry + y0) * W + x + rx + x0, f = 1 - (1 - smoothstep(0.35, 0.8, G[q])) * z;
+          const i = (y + ry + y0) * W + x + rx + x0, f = 1 - (1 - smoothstep(0.35, 0.8, G[q])) * z * (1 - smoothstep(0.62, 0.72, Math.abs(x + rx + x0 - cx) / faceW));   // fades out over the shoulders
           if (f < 1 && A[i]) { if (A[i] > 127 && A[i] * f <= 127) removed++; A[i] = Math.round(A[i] * f); }
         }
       }
@@ -599,6 +774,8 @@ export async function analyze(blob, quarterTurns = null) {
   }
   rgb0.delete(); aF0.delete(); tl("face");
   if (!found) throw new PhotoError("No face detected. Use a clear, front-facing photo.");
+  // the cut-out model reads sideways people poorly: once the photo is upright, cut out again
+  if (k) { aF.delete(); aF = await personMaskF(rgb); tl("model (upright)"); }
   let { lm, n } = found;
   const ovalW = () => { const xs = FACE_OVAL.map((i) => lm[i][0]); return Math.max(...xs) - Math.min(...xs); };
   let faceW = ovalW();
@@ -628,11 +805,16 @@ export async function analyze(blob, quarterTurns = null) {
   if (DEBUG) console.log("[ppg] neck shadow px cleared", cleared);
   // the cleared shadow is now known background: re-measure it, so edge pixels lose the shadow's tint as well
   if (cleared) { bgEst.delete(); bgEst = estimateBackground(rgb, alpha); }
+  const rim = removeEdgeTint(rgb, alpha, bgEst, faceW); snap("8_tint", alpha); tl("edge tint");
+  const light = wallLight(rgb, alpha);
+  const strands = light && light.plain ? recoverStrands(rgb, alpha, bgEst, lm, faceW) : 0; snap("9_strands", alpha); tl("strands");
+  if (light && light.plain) dropLooseBits(rgb, alpha, bgEst, faceW);
+  if (DEBUG) console.log("[ppg] strand px", strands);
   const warnings = [];
   if (k && quarterTurns === null) warnings.push(`Photo was sideways/upside-down - auto-rotated ${k * 90}°.`);
   if (n > 1) warnings.push("More than one face found - using the largest one.");
   if (faceW < 180) warnings.push("Face is small in this photo; print quality may be low. Move the camera closer.");
-  return { rgb, alpha, alpha0: alpha.clone(), bgEst, lm, faceW, warnings, quarterTurns: k, crownCache: new Map() };
+  return { rgb, alpha, alpha0: alpha.clone(), bgEst, light, rim, lm, faceW, warnings, quarterTurns: k, crownCache: new Map() };
 }
 
 export function freeAnalysis(a) {
@@ -826,11 +1008,25 @@ export function prepare(a, s, healMask) {
     // matting equation: pixel = a*person + (1-a)*background  ->  swap the background part for pure white.
     // This also removes the old background's colour from hair and edge pixels (no blue/green fringe).
     const D = img.data, A = a.alpha.data, B = a.bgEst.data;
+    const wb = s.studio && a.light && a.light.gain && a.light.cast > 0.015 ? a.light.gain : null;
+    if (wb) {                                             // neutral colours: the wall is the white reference
+      for (let i = 0, p = 0; i < A.length; i++, p += 3) if (A[i]) for (let c = 0; c < 3; c++) { D[p + c] = Math.min(255, D[p + c] * wb[c]); }
+      notes.push("Room-light colour cast removed (measured from the wall).");
+    }
+    const g0 = wb ? wb[0] : 1, g1 = wb ? wb[1] : 1, g2 = wb ? wb[2] : 1, bw = [g0, g1, g2];
     for (let i = 0, p = 0; i < A.length; i++, p += 3) {
       const al = A[i]; if (al === 255) continue;
       if (al === 0) { D[p] = D[p + 1] = D[p + 2] = 255; continue; }
-      const u = 1 - al / 255;
-      for (let c = 0; c < 3; c++) D[p + c] = Math.max(0, Math.min(255, D[p + c] + u * (255 - B[p + c])));
+      // a pixel that is x % person can be at most x % dark: whatever is darker is wall shadow showing through
+      const u = 1 - al / 255, floor = 255 - al;
+      for (let c = 0; c < 3; c++) D[p + c] = Math.max(floor, Math.min(255, D[p + c] + u * (255 - Math.min(255, B[p + c] * bw[c]))));
+    }
+    // rim: keep each edge pixel's brightness, but give it the person's own colour instead of the old wall's
+    const { idx, own } = a.rim;
+    for (let n = 0, o = 0; n < idx.length; n++, o += 4) {
+      const i = idx[n], al = A[i] / 255; if (!al) continue;
+      const p = i * 3, w = own[o + 3], y = (D[p] * 77 + D[p + 1] * 150 + D[p + 2] * 29) / 256;
+      for (let c = 0; c < 3; c++) D[p + c] = Math.max(255 - A[i], Math.min(255, D[p + c] * (1 - w) + (y + own[o + c] * al) * w));
     }
   }
   if (healMask) {
@@ -838,40 +1034,29 @@ export function prepare(a, s, healMask) {
   }
   t.free(); lap("composite+heal");
   const { ext, extAlpha } = extendBody(img, a.alpha); lap("extendBody");
-  return { img, ext, extAlpha, notes, removeBg: s.removeBg };
+  return { img, ext, extAlpha, notes, removeBg: s.removeBg, studio: s.studio };
 }
 export function freePrepared(p) { if (!p) return; p.img.delete(); p.ext.delete(); p.extAlpha.delete(); }
 
 function extendBody(img, alpha) {
-  // pad below the image; each column whose clothing reaches the lower part of the frame is continued
-  // straight down from its lowest person pixel (also handles tilted photos)
+  // Below the end of the photo, continue the clothing by mirroring it (keeps its real texture and colour);
+  // only a few millimetres of this are ever visible, because the framing avoids it where the rules allow.
   const h = alpha.rows, w = alpha.cols, H2 = h * 2;
   const ext = new cv.Mat(H2, w, cv.CV_8UC3, new cv.Scalar(255, 255, 255));
   const extA = cv.Mat.zeros(H2, w, cv.CV_8UC1);
-  img.copyTo(ext.roi(new cv.Rect(0, 0, w, h)));
-  alpha.copyTo(extA.roi(new cv.Rect(0, 0, w, h)));
-  const A = alpha.data, I = img.data, E = ext.data, EA = extA.data;
-  const last = new Int32Array(w).fill(-1);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (A[y * w + x] > 127) last[x] = y;
-  const cols = []; for (let x = 0; x < w; x++) if (last[x] >= h * 0.8) cols.push(x);
-  if (cols.length) {
-    const colour = new Float32Array(w * 3), wt = new Float32Array(w);
-    for (const x of cols) {
-      const s = [[], [], []];
-      for (let d = 4; d < 16; d += 2) { const y = Math.max(0, last[x] - d); for (let c = 0; c < 3; c++) s[c].push(I[(y * w + x) * 3 + c]); }
-      for (let c = 0; c < 3; c++) { s[c].sort((p, q) => p - q); colour[x * 3 + c] = s[c][s[c].length >> 1]; }
-      wt[x] = 1;
-    }
-    // smooth across columns
-    const k = Math.max(3, Math.round(w * 0.02)) | 1, r = k >> 1;
-    const sm = new Float32Array(w * 3), sw = new Float32Array(w);
-    for (let x = 0; x < w; x++) for (let j = -r; j <= r; j++) {
-      const xx = x + j; if (xx < 0 || xx >= w || !wt[xx]) continue;
-      sw[x] += 1; for (let c = 0; c < 3; c++) sm[x * 3 + c] += colour[xx * 3 + c];
-    }
-    for (const x of cols) {
-      const c0 = sm[x * 3] / sw[x], c1 = sm[x * 3 + 1] / sw[x], c2 = sm[x * 3 + 2] / sw[x];
-      for (let y = Math.max(0, last[x] - 3); y < H2; y++) { const p = (y * w + x) * 3; E[p] = c0; E[p + 1] = c1; E[p + 2] = c2; EA[y * w + x] = 255; }
+  const top = new cv.Rect(0, 0, w, h);
+  let r = ext.roi(top); img.copyTo(r); r.delete(); r = extA.roi(top); alpha.copyTo(r); r.delete();
+  const A = alpha.data, E = ext.data, EA = extA.data;
+  const band = Math.max(4, Math.round(h * 0.12));        // mirror a band of clothing back and forth
+  for (let x = 0; x < w; x++) {
+    let last = -1;
+    for (let y = h - 1; y >= h * 0.8; y--) if (A[y * w + x] > 200) { last = y; break; }
+    if (last < 0) continue;
+    const e = Math.max(0, last - 2);                     // skip the soft last rows
+    for (let y = e + 1; y < H2; y++) {
+      const m = (y - e) % (2 * band), q = Math.max(0, e - (m < band ? m : 2 * band - m)), src = q * w + x, dst = y * w + x;
+      const ok = A[src] > 200, sp = (ok ? src : e * w + x) * 3, d = dst * 3;
+      E[d] = E[sp]; E[d + 1] = E[sp + 1]; E[d + 2] = E[sp + 2]; EA[dst] = 255;
     }
   }
   return { ext, extAlpha: extA };
@@ -921,12 +1106,29 @@ export function computeTransform(a, spec, adj) {
   if (crownCut) crown = Math.min(crown, est);
   const headSrc = chinY - crown;
   if (DEBUG) console.log("[ppg] transform", JSON.stringify({ faceW: Math.round(a.faceW), nose: lmR[NOSE_TIP].map(Math.round), chinY: Math.round(chinY), crown: Math.round(crown), foreheadY: Math.round(foreheadY), size: [a.rgb.cols, a.rgb.rows] }));
-  const headTarget = (spec.head_min_mm + spec.head_max_mm) / 2;
-  const s = (mm2px(headTarget) / headSrc) * adj.zoom;
   const eyeSrcY = (mean(IRIS_A.map((i) => lmR[i]))[1] + mean(IRIS_B.map((i) => lmR[i]))[1]) / 2;
-  let ty;
-  if (spec.eye_min_mm != null) ty = H - mm2px((spec.eye_min_mm + spec.eye_max_mm) / 2) - s * eyeSrcY;
-  else ty = (H - s * headSrc) * 0.42 - s * crown;     // a little more room under the chin than above the hair
+  // Framing: the middle of the allowed range - unless the photo ends too high on the chest. Then use the room the
+  // rules leave (a slightly larger head, eyes slightly lower) so real clothing fills the frame, not invented cloth.
+  const place = (u) => {                                // u: 0 = ideal framing .. 1 = limit of the allowed range
+    const hMid = (spec.head_min_mm + spec.head_max_mm) / 2, hTop = Math.max(hMid, spec.head_max_mm - 0.6);
+    const s = (mm2px(hMid + (hTop - hMid) * u) / headSrc) * adj.zoom;
+    let ty;
+    if (spec.eye_min_mm != null) {
+      const eMid = (spec.eye_min_mm + spec.eye_max_mm) / 2, eLow = Math.min(eMid, spec.eye_min_mm + 0.5);
+      ty = H - mm2px(eMid + (eLow - eMid) * u) - s * eyeSrcY;
+    } else ty = (H - s * headSrc) * (0.42 + 0.13 * u) - s * crown;   // a little more room under the chin than above
+    return { s, ty };
+  };
+  // where the bottom edge of the photo lands (highest point of it inside the frame)
+  const bl = apply(R, [0, a.rgb.rows]), br = apply(R, [a.rgb.cols, a.rgb.rows]);
+  const bottomAt = ({ s, ty }) => {
+    const at = (X) => { const x = (X - W / 2) / s + cx, f = Math.min(1, Math.max(0, (x - bl[0]) / (br[0] - bl[0] || 1))); return s * (bl[1] + (br[1] - bl[1]) * f) + ty; };
+    return Math.min(at(0), at(W));
+  };
+  let fit = 0;
+  while (fit < 1 && bottomAt(place(fit)) < H) fit = Math.min(1, fit + 0.05);
+  let { s, ty } = place(fit);
+  const missing = Math.max(0, H - bottomAt({ s, ty }));  // still short at the limit: rows without real clothing
   let tx = W / 2 - s * cx;
   tx += (adj.shift_x / 100) * W; ty += (adj.shift_y / 100) * H;
   const M = [[s * R[0][0], s * R[0][1], s * R[0][2] + tx], [s * R[1][0], s * R[1][1], s * R[1][2] + ty]];
@@ -941,7 +1143,7 @@ export function computeTransform(a, spec, adj) {
       head_ok: spec.head_min_mm - 0.3 <= headMm && headMm <= spec.head_max_mm + 0.3,
       eye_ok: spec.eye_min_mm == null ? null : spec.eye_min_mm - 0.3 <= eyeMm && eyeMm <= spec.eye_max_mm + 0.3,
       crown_px: crownO, chin_px: chinO, eye_px: eyeO,
-      auto_rotation: r1(roll), head_turn: (lmR[NOSE_TIP][0] - cx) / Math.max(1, xr - xl), crown_cut: crownCut,
+      auto_rotation: r1(roll), head_turn: (lmR[NOSE_TIP][0] - cx) / Math.max(1, xr - xl), crown_cut: crownCut, missing_mm: r1(missing * px2mm),
     },
   };
 }
@@ -963,6 +1165,22 @@ function tone(img, mask, adj) {
 }
 
 /** returns {img: RGB mat (caller deletes), M, W, H, meas} */
+// Light finishing sharpen at print size: brightness only (no colour noise), person only (no halo on the outline).
+function finishSharpen(img, mask) {
+  const t = tracker(), g = t(new cv.Mat()), b = t(new cv.Mat());
+  cv.cvtColor(img, g, cv.COLOR_RGB2GRAY); cv.GaussianBlur(g, b, new cv.Size(0, 0), 1.1);
+  let inner = null;
+  if (mask) { inner = t(new cv.Mat()); cv.erode(mask, inner, t(cv.Mat.ones(5, 5, cv.CV_8U)), new cv.Point(-1, -1), 1, cv.BORDER_REPLICATE); cv.GaussianBlur(inner, inner, new cv.Size(0, 0), 1.2, 0, cv.BORDER_REPLICATE); }
+  const D = img.data, G = g.data, B = b.data, M = inner ? inner.data : null;
+  for (let i = 0, p = 0; i < G.length; i++, p += 3) {
+    let d = G[i] - B[i]; d = Math.abs(d) < 1.5 ? 0 : d - Math.sign(d) * 1.5;           // leave smooth skin alone
+    d = Math.max(-14, Math.min(14, d * 0.55)) * (M ? M[i] / 255 : 1); if (!d) continue;
+    for (let c = 0; c < 3; c++) D[p + c] = Math.max(0, Math.min(255, D[p + c] + d));
+  }
+  t.free();
+}
+
+/** renders the final photo */
 export function render(a, prep, spec, adj) {
   const t = tracker();
   const { M, W, H, meas } = computeTransform(a, spec, adj);
@@ -986,6 +1204,7 @@ export function render(a, prep, spec, adj) {
     const o2 = new cv.Mat(); cv.resize(out, o2, fin, 0, 0, cv.INTER_AREA); out.delete(); out = o2;
     if (am) { const a2 = t(new cv.Mat()); cv.resize(am, a2, fin, 0, 0, cv.INTER_AREA); am = a2; }
   }
+  if (prep.studio) finishSharpen(out, am);
   tone(out, am, adj);
   t.free();
   return { img: out, M, W, H, meas };
