@@ -12,7 +12,7 @@ A web page that turns a customer photo into a print-ready passport photo. **Ever
 1. **Upload** a photo (drag & drop, click, or Ctrl+V paste). Sideways or upside-down photos are turned upright automatically. Use ⟲ / ⟳ if one isn't.
 2. **Choose the document.** United States Passport is the default and first in the list, followed by more than 200 country and document sizes. Type to search.
 3. **Retouch** (automatic, adjustable):
-   * White background. The built-in remover runs a second close-up pass on the head and hair and snaps the outline to the real edges. It replaces any colour from the old background in the hair and along the edges with white, and clears wall shadows cast next to the person. Along the last few pixels of the outline, anything that is the wall's colour but darker than the lit wall is treated as shadow and turned white. Skin has a different colour, and dark hair and beards are far darker than a shadow. Larger shadow patches are cleared when they're wall-coloured, smooth and fade softly into the wall. Hair, ears, shoulders and clothing (which have texture or a sharp edge) are kept, and the face is never touched. If anything is left, **Brush › Erase background** paints it white, and **Brush › Restore person** brings back anything removed by mistake.
+   * White background. The built-in remover runs a second close-up pass on the head and hair and snaps the outline to the real edges. It replaces any colour from the old background in the hair and along the edges with white, and clears wall shadows cast next to the person. Along the last few pixels of the outline, anything that is the wall's colour but darker than the lit wall is treated as shadow and turned white. Skin has a different colour, and dark hair and beards are far darker than a shadow. Larger shadow patches are cleared when they're wall-coloured, smooth and fade softly into the wall. Hair, ears, shoulders and clothing (which have texture or a sharp edge) are kept, and the face is never touched. Dark or brownish shadows under the ears and beside the neck are found by a second model that recognises hair, skin and clothes; their colour is learned from the photo itself and cut out along the ear, jaw and collar. If anything is left, **Brush › Erase background** paints it white, and **Brush › Restore person** brings back anything removed by mistake.
    * Slight airbrush, on skin only. Eyes, lips, brows, beards and hair are left alone, and texture is kept.
    * Slight blemish fix
    * Dark-skin exposure. *Auto* gently lifts a dark face so the features read clearly, without changing the skin tone. It can also be set to *Always on* or *Off*.
@@ -53,7 +53,7 @@ python -m http.server 8080
 
 ### First visit
 
-The first visit downloads about 85 MB (AI models + image libraries). After that everything is cached, the page opens in seconds, and it works without internet. The page reloads itself once on the first visit to enable multi-threaded processing.
+The first visit downloads about 100 MB (AI models + image libraries). After that everything is cached, the page opens in seconds, and it works without internet. The page reloads itself once on the first visit to enable multi-threaded processing.
 
 Tip: in Chrome or Edge, use the *install app* icon in the address bar to get a desktop shortcut that opens in its own window.
 
@@ -92,7 +92,7 @@ js/app.js                 UI
 sw.js                     offline cache + multi-threading headers
 data/countries.json       passport sizes
 coupons/                  built-in coupons (+ manifest.json)
-models/                   face detector + face landmark models, background-removal model (u2net human seg, 8-bit, split in 3 parts)
+models/                   face detector + face landmark models, hair/skin/clothes model (finds shadows beside the neck), background-removal model (u2net human seg, 8-bit, split in 3 parts)
 vendor/                   OpenCV.js, MediaPipe, ONNX Runtime Web, Anthropic SDK
 ```
 

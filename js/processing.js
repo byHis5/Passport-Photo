@@ -2,7 +2,7 @@
 //   analyze()  : load photo, person mask (background model), face landmarks, auto-orient
 //   prepare()  : blemish fix, airbrush, dark-skin exposure, white background, heal/inpaint
 //   render()   : straighten, scale + crop to the selected document spec, tone adjustments
-import { FaceDetector, FaceLandmarker, FilesetResolver } from "../vendor/mediapipe/vision_bundle.mjs";
+import { FaceDetector, FaceLandmarker, FilesetResolver, ImageSegmenter } from "../vendor/mediapipe/vision_bundle.mjs";
 import * as ort from "../vendor/ort/ort.wasm.min.mjs";
 
 export const DPI = 300;
@@ -21,7 +21,7 @@ const IRIS_A = [468, 469, 470, 471, 472], IRIS_B = [473, 474, 475, 476, 477];
 export class PhotoError extends Error {}
 
 // ------------------------------------------------------------------ model loading
-let cv = null, landmarker = null, detector = null, segSession = null;
+let cv = null, landmarker = null, detector = null, partsModel = null, segSession = null;
 const base = new URL("../", import.meta.url).href;
 
 // NB: the OpenCV.js module object is "thenable" - never return/await it directly or the promise
@@ -41,7 +41,7 @@ async function waitForCv() {
 }
 
 export async function loadModels(progress = () => {}) {
-  if (cv && landmarker && detector && segSession) return;
+  if (cv && landmarker && detector && partsModel && segSession) return;
   progress("Loading image tools…");
   await waitForCv();
   progress("Loading face model…");
@@ -53,6 +53,10 @@ export async function loadModels(progress = () => {}) {
   detector = await FaceDetector.createFromOptions(fileset, {
     baseOptions: { modelAssetPath: base + "models/face_detector.tflite", delegate: "CPU" },
     runningMode: "IMAGE", minDetectionConfidence: 0.5,
+  });
+  partsModel = await ImageSegmenter.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: base + "models/selfie_multiclass.tflite", delegate: "CPU" },
+    runningMode: "IMAGE", outputConfidenceMasks: true, outputCategoryMask: false,
   });
   progress("Loading background model…");
   ort.env.wasm.wasmPaths = base + "vendor/ort/";
@@ -405,6 +409,92 @@ function shadowRimSoft(rgb, a8, rad) {
   t.free();
 }
 
+// Shadows in the pockets under the ears and beside the neck. They are often as dark as skin and tinted brown by
+// light bouncing off it, so no fixed colour rule can tell them apart - and the main model counts them as person.
+//  1. A second model that labels hair / skin / clothes / accessories / background looks at a close-up of the face
+//     and neck. Spots the main model kept but this one does not recognise as a person are the shadow SAMPLES.
+//     No samples -> nothing to do: photos without such shadows are left exactly as they are.
+//  2. From those samples the shadow's colours are learned from this very photo (GrabCut), against the colours of
+//     the ear, jaw, neck and collar next to it, and the rest of the shadow is cut out along the real edge.
+// It can only remove, only below mid-ear, and never hair, clothes, accessories or the inside of the face.
+const PARTS = 512;
+function clearNeckShadows(rgb, a8, lm, faceW) {
+  const W = rgb.cols, H = rgb.rows;
+  const ox = FACE_OVAL.map((i) => lm[i][0]), oy = FACE_OVAL.map((i) => lm[i][1]);
+  const cx = (Math.min(...ox) + Math.max(...ox)) / 2, cy = (Math.min(...oy) + Math.max(...oy)) / 2;
+  const side = Math.round(faceW * 1.6), X = Math.round(cx - side / 2), Y = Math.round(lm[CHIN][1] - faceW * 1.3);
+  const x0 = Math.max(0, X), y0 = Math.max(0, Y), w = Math.min(W, X + side) - x0, h = Math.min(H, Y + side) - y0;
+  if (w < 40 || h < 40) return 0;
+  const t = tracker(); let removed = 0;
+  try {
+    const crop = t(rgb.roi(new cv.Rect(x0, y0, w, h)).clone());
+    const c = document.createElement("canvas"); c.width = c.height = PARTS;
+    const g = c.getContext("2d"), k = PARTS / side; g.imageSmoothingQuality = "high";
+    g.fillStyle = "#eee"; g.fillRect(0, 0, PARTS, PARTS);
+    g.drawImage(matToCanvas(crop), (x0 - X) * k, (y0 - Y) * k, w * k, h * k);
+    const res = partsModel.segment(c), mw = res.confidenceMasks[0].width, mh = res.confidenceMasks[0].height;
+    const F = res.confidenceMasks.map((q) => q.getAsFloat32Array().slice()); res.close();
+    const back = (vals) => {                               // model square -> crop pixels
+      const m = t(new cv.Mat(mh, mw, cv.CV_32F)); m.data32F.set(vals);
+      const big = t(new cv.Mat()); cv.resize(m, big, new cv.Size(side, side), 0, 0, cv.INTER_LINEAR);
+      return t(big.roi(new cv.Rect(x0 - X, y0 - Y, w, h)).clone());
+    };
+    const mHair = back(F[1]), mCloth = back(F[4]), mOther = back(F[5]), mPerson = back(F[1].map((v, i) => v + F[2][i] + F[3][i] + F[4][i]));
+    const lab = t(new cv.Mat()); cv.cvtColor(crop, lab, cv.COLOR_RGB2Lab);
+    const face = t(cv.Mat.zeros(h, w, cv.CV_8UC1));
+    fillPolys(face, [FACE_OVAL.map((i) => [cx + (lm[i][0] - cx) * 0.88 - x0, cy + (lm[i][1] - cy) * 0.97 - y0])], 255);
+    for (const [xa, xb, ear] of [[0, cx - 0.28 * faceW - x0, lm[234][1]], [cx + 0.28 * faceW - x0, w, lm[454][1]]]) {
+      const rx = Math.max(0, Math.round(xa)), ry = Math.max(0, Math.round(ear - 0.12 * faceW - y0)), rw = Math.min(w, Math.round(xb)) - rx, rh = h - ry;
+      if (rw < 12 || rh < 12) continue;
+      const seed = t(new cv.Mat(rh, rw, cv.CV_8UC1)), core = t(new cv.Mat(rh, rw, cv.CV_8UC1)), keep = t(new cv.Mat(rh, rw, cv.CV_8UC1));
+      {
+        const A = a8.data, P = mPerson.data32F, O = mOther.data32F, Hr = mHair.data32F, C = mCloth.data32F, L = lab.data, FD = face.data;
+        const SD = seed.data, CD = core.data, KD = keep.data;
+        for (let y = 0, q = 0; y < rh; y++) for (let x = 0; x < rw; x++, q++) {
+          const i = (y + ry) * w + x + rx, a = L[i * 3 + 1] - 128, b = L[i * 3 + 2] - 128, l = L[i * 3];
+          const tan = l > 50 && l < 225 && a < 14 && b > -3 && b < 45 && b >= a * 1.15;       // possible shadow colour
+          const accessory = O[i] > 0.6 || (O[i] > 0.35 && !tan);
+          SD[q] = A[(y + ry + y0) * W + x + rx + x0] > 200 && P[i] < 0.6 && !FD[i] && !accessory ? 255 : 0;
+          CD[q] = P[i] > 0.93 ? 255 : 0;
+          KD[q] = FD[i] || Hr[i] > 0.6 || C[i] > 0.6 || accessory ? 255 : 0;
+        }
+      }
+      const k3 = t(cv.Mat.ones(3, 3, cv.CV_8U)); cv.morphologyEx(seed, seed, cv.MORPH_OPEN, k3);
+      const ns = cv.countNonZero(seed) / (faceW * faceW);
+      if (ns < 0.0012 || ns > 0.12) continue;                // no shadow here / far too big to be one
+      const ck = Math.max(3, Math.round(faceW * 0.05));
+      cv.erode(core, core, t(cv.Mat.ones(ck, ck, cv.CV_8U)), new cv.Point(-1, -1), 1, cv.BORDER_REPLICATE);
+      const sc = Math.min(1, 300 / faceW), sz = new cv.Size(Math.max(8, Math.round(rw * sc)), Math.max(8, Math.round(rh * sc)));
+      const tri = t(new cv.Mat(rh, rw, cv.CV_8UC1));
+      {
+        const A = a8.data, P = mPerson.data32F, SD = seed.data, CD = core.data, KD = keep.data, TD = tri.data;
+        for (let y = 0, q = 0; y < rh; y++) for (let x = 0; x < rw; x++, q++)
+          TD[q] = SD[q] || A[(y + ry + y0) * W + x + rx + x0] < 40 ? cv.GC_BGD : CD[q] || KD[q] ? cv.GC_FGD
+            : P[(y + ry) * w + x + rx] < 0.7 ? cv.GC_PR_BGD : cv.GC_PR_FGD;
+      }
+      const small = t(new cv.Mat()), tm = t(new cv.Mat());
+      cv.resize(t(crop.roi(new cv.Rect(rx, ry, rw, rh))), small, sz, 0, 0, cv.INTER_AREA);
+      cv.resize(tri, tm, sz, 0, 0, cv.INTER_NEAREST);
+      { let fg = 0, bg = 0; const T = tm.data; for (let i = 0; i < T.length; i++) (T[i] & 1) ? fg++ : bg++; if (fg < 20 || bg < 20) continue; }
+      cv.grabCut(small, tm, new cv.Rect(0, 0, 1, 1), t(new cv.Mat()), t(new cv.Mat()), 3, cv.GC_INIT_WITH_MASK);
+      const fgS = t(new cv.Mat(tm.rows, tm.cols, cv.CV_32F));
+      { const T = tm.data, G = fgS.data32F; for (let i = 0; i < G.length; i++) G[i] = T[i] & 1; }   // (probable) person = 1
+      const fg = t(new cv.Mat()); cv.resize(fgS, fg, new cv.Size(rw, rh), 0, 0, cv.INTER_LINEAR);
+      cv.GaussianBlur(fg, fg, new cv.Size(0, 0), Math.max(1, faceW * 0.009), 0, cv.BORDER_REPLICATE);   // smooth cut line
+      const A = a8.data, G = fg.data32F, FD = face.data;
+      for (let y = 0, q = 0; y < rh; y++) {
+        const z = Math.min(1, y / (0.08 * faceW));           // ease in around mid-ear
+        for (let x = 0; x < rw; x++, q++) {
+          if (FD[(y + ry) * w + x + rx]) continue;
+          const i = (y + ry + y0) * W + x + rx + x0, f = 1 - (1 - smoothstep(0.35, 0.8, G[q])) * z;
+          if (f < 1 && A[i]) { if (A[i] > 127 && A[i] * f <= 127) removed++; A[i] = Math.round(A[i] * f); }
+        }
+      }
+    }
+  } finally { t.free(); }
+  return removed;
+}
+
 function bodyEdgeF(aF) {
   // number of 90deg clockwise turns so the shoulders (widest mask part) sit at the bottom
   const h = aF.rows, w = aF.cols, A = aF.data32F, bh = Math.max(1, h >> 3), bw = Math.max(1, w >> 3);
@@ -529,11 +619,15 @@ export async function analyze(blob, quarterTurns = null) {
   const AF = aF.data32F; for (let i = 0; i < AF.length; i++) AF[i] = smoothstep(0.1, 0.9, AF[i]);
   keepLargestF(aF); snap("3_refined", aF); tl("guided");
   let alpha = new cv.Mat(); aF.convertTo(alpha, cv.CV_8U, 255); aF.delete();
-  const bgEst = estimateBackground(rgb, alpha); tl("bgEst");
+  let bgEst = estimateBackground(rgb, alpha); tl("bgEst");
   const zr = Math.max(2, Math.round(faceW * 0.01));
   cleanEdgeSoft(rgb, alpha, bgEst, zr); snap("4_cleanedge", alpha); tl("cleanEdge");
   alpha = removeShadows(rgb, alpha, bgEst, lm, faceW); snap("5_shadows", alpha); tl("shadows");
   shadowRimSoft(rgb, alpha, zr); snap("6_rim", alpha); tl("rim");
+  const cleared = clearNeckShadows(rgb, alpha, lm, faceW); snap("7_neck", alpha); tl("neck shadows");
+  if (DEBUG) console.log("[ppg] neck shadow px cleared", cleared);
+  // the cleared shadow is now known background: re-measure it, so edge pixels lose the shadow's tint as well
+  if (cleared) { bgEst.delete(); bgEst = estimateBackground(rgb, alpha); }
   const warnings = [];
   if (k && quarterTurns === null) warnings.push(`Photo was sideways/upside-down - auto-rotated ${k * 90}°.`);
   if (n > 1) warnings.push("More than one face found - using the largest one.");
